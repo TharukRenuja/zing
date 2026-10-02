@@ -2,6 +2,13 @@ use std::io::{self, Read, Write};
 
 use serde_json::{json, Value};
 
+/// Largest native-messaging frame accepted.
+///
+/// A download request carries a URL, a filename and a few options, so a
+/// megabyte is already generous. This only bounds what a malformed or
+/// compromised extension can ask the host to allocate.
+const MAX_NATIVE_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Native messaging host for the zing browser extension.
 ///
 /// The browser spawns this binary and exchanges length-prefixed JSON
@@ -30,6 +37,15 @@ fn read_message() -> Result<Option<Value>, String> {
         read += n;
     }
     let len = u32::from_le_bytes(len_buf) as usize;
+    // The length comes from the other end, so it is checked before it is used
+    // to size an allocation. Without this a malformed frame can ask for 4 GiB
+    // and the attempt to reserve it is the denial of service.
+    if len > MAX_NATIVE_MESSAGE_BYTES {
+        return Err(format!(
+            "native message of {len} bytes exceeds the {} byte limit",
+            MAX_NATIVE_MESSAGE_BYTES
+        ));
+    }
     let mut body = vec![0u8; len];
     let mut read = 0;
     while read < len {

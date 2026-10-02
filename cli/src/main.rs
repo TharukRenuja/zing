@@ -615,10 +615,15 @@ pub fn parse_netrc_for_url(url: &str, headers: &mut Vec<(String, String)>) {
 }
 
 fn run_hook(cmd: &str, filepath: &str) {
-    let expanded = cmd.replace("{}", filepath);
+    // The filename is quoted rather than pasted in raw: it can come from a
+    // server's Content-Disposition header, so an unquoted path with shell
+    // syntax in it would run as a second command. ZING_DOWNLOAD_PATH is also
+    // exported for hooks that would rather read it than interpolate it.
+    let expanded = cmd.replace("{}", &zing_core::util::shell_quote(filepath));
     if let Ok(mut child) = std::process::Command::new("sh")
         .arg("-c")
         .arg(&expanded)
+        .env("ZING_DOWNLOAD_PATH", filepath)
         .spawn()
     {
         let _ = child.wait();
@@ -2251,6 +2256,12 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                             checksum_ok = Some(false);
                         }
                     }
+                }
+                // The completion hook belongs inside this branch. It used to
+                // sit after the early return, which meant --on-download-complete
+                // only ever fired in request mode and never for a real download.
+                if let Some(ref cmd) = on_complete {
+                    run_hook(cmd, &final_name);
                 }
                 return Ok(Some(TaskOutcome::Completed(Summary {
                     id: task_id,

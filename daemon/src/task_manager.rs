@@ -333,6 +333,19 @@ impl TaskManager {
             .collect();
         if let Ok(json) = serde_json::to_string_pretty(&entries) {
             let _ = tokio::fs::write(&self.session_path, json).await;
+            // The session records request headers, proxy URLs, hook strings and
+            // cookie paths, so it can hold bearer tokens and passwords. Write
+            // it as the write already happened, because widening the mode
+            // afterwards would leave a window where it is readable by the group
+            // or others. This is what the auth-token file already does.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &self.session_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
         }
     }
 
@@ -1031,10 +1044,15 @@ impl Default for TaskManager {
 }
 
 fn run_hook(cmd: &str, filepath: &str) {
-    let expanded = cmd.replace("{}", filepath);
+    // The filename is quoted rather than pasted in raw. In daemon mode the name
+    // can be chosen by the server through Content-Disposition, so an unquoted
+    // path containing shell syntax would run as a second command. The auth
+    // token does not help here: the user configured this hook themselves.
+    let expanded = cmd.replace("{}", &zing_core::util::shell_quote(filepath));
     if let Ok(mut child) = std::process::Command::new("sh")
         .arg("-c")
         .arg(&expanded)
+        .env("ZING_DOWNLOAD_PATH", filepath)
         .spawn()
     {
         let _ = child.wait();
@@ -1525,5 +1543,24 @@ mod tests {
         let t2 = mgr.get_task(id2).await.unwrap();
         assert_eq!(t1.status, TaskStatus::Downloading);
         assert_eq!(t2.status, TaskStatus::Pending);
+    }
+
+    /// A session file can hold bearer tokens, proxy passwords and cookie paths,
+    /// so it must not be readable by anyone but its owner.
+    #[tokio::test]
+    async fn test_session_file_is_owner_only() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mgr = TaskManager::new();
+            mgr.save_session().await;
+
+            let meta = tokio::fs::metadata(&mgr.session_path)
+                .await
+                .expect("session file should exist");
+            let mode = meta.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "session.json must be 0600, found {:o}", mode);
+        }
     }
 }

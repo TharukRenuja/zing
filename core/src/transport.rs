@@ -40,7 +40,15 @@ pub fn default_addr() -> String {
                 .to_string_lossy()
                 .to_string();
         }
-        "/tmp/zing.sock".to_string()
+        // A predictable path in a shared world-writable directory lets any
+        // local process pre-create or replace the socket and stop the daemon
+        // from starting. Prefer a directory only this user can enter; the
+        // random token authenticates clients but cannot help when the socket
+        // itself cannot be created.
+        match private_runtime_dir() {
+            Some(dir) => dir.join("zing.sock").to_string_lossy().to_string(),
+            None => "/tmp/zing.sock".to_string(),
+        }
     }
     #[cfg(windows)]
     {
@@ -51,9 +59,35 @@ pub fn default_addr() -> String {
     }
 }
 
+/// A directory only this user can enter, for the socket when the system does
+/// not provide one. `HOME` is user-owned by definition, unlike `/tmp`, and core
+/// has no `dirs` dependency, so this stays on the standard variable.
+#[cfg(unix)]
+fn private_runtime_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from)
+        .map(|home| home.join(".local").join("run").join("zing"))
+}
+
 pub async fn bind(addr: &str) -> std::io::Result<DaemonListener> {
     #[cfg(unix)]
     {
+        // Create the parent with owner-only permissions before binding, so the
+        // socket is never briefly reachable through a world-readable path.
+        if let Some(parent) = std::path::Path::new(addr).parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                    tracing::warn!("Could not create socket dir {}: {e}", parent.display());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
         let _ = tokio::fs::remove_file(addr).await;
         let listener = tokio::net::UnixListener::bind(addr)?;
         Ok(listener)
