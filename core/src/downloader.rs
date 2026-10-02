@@ -87,6 +87,10 @@ struct SharedState {
     /// Status code of the last response seen. A caller reporting a result with
     /// curl's -w needs it, and by then the response is long gone.
     pub last_status: AtomicU16,
+    /// Absolute epoch-millis deadline before which the server asked us not to
+    /// retry, taken from a `Retry-After` header on a 429 or 503. `0` means no
+    /// instruction has been received.
+    pub server_backoff_until_ms: std::sync::atomic::AtomicU64,
     pub max_filesize: u64,
     pub use_cd: bool,
     pub cookie_jar: Option<Arc<ZingCookieStore>>,
@@ -432,6 +436,7 @@ impl DownloadTask {
                 bandwidth_estimate: AtomicU64::new(0),
                 probe_bandwidth_estimate: AtomicU64::new(0),
                 last_status: AtomicU16::new(0),
+                server_backoff_until_ms: std::sync::atomic::AtomicU64::new(0),
                 max_filesize,
                 use_cd,
                 cookie_jar,
@@ -859,7 +864,43 @@ impl DownloadTask {
             run_connection(state, 0).await;
         }));
 
-        if is_small_file {
+        // An explicit --connections is a decision the user has already made, so
+        // it is applied at once: no measurement window, and no letting a
+        // measured rate talk the count back down. The 200 MiB threshold exists
+        // to stop *automatic* selection guessing wrong on a small file, and it
+        // used to apply here too, so `-N 4` on a 20 MB file silently ran on one
+        // connection while --help promised "max parallel connections".
+        let explicit_connections = self.state.segment_mgr.lock().await.max_connections;
+
+        if let Some(target) = explicit_connections {
+            if target > 1 {
+                // Per-chunk floor for this split. MIN_SEGMENT_BYTES is 4 MiB,
+                // which is larger than many files -N would be asked to divide,
+                // so without this a 3 MB file could not be split at all.
+                let floor = (total_size / target as u64)
+                    .clamp(constants::SEGMENT_MIN_SIZE, constants::MIN_SEGMENT_BYTES);
+                tracing::debug!(
+                    "Explicit --connections={target} on {} bytes: splitting now, chunk floor {floor} bytes",
+                    total_size,
+                );
+                let new_ids = {
+                    let mut mgr = self.state.segment_mgr.lock().await;
+                    let ids = mgr.redivide_active(0, target, floor);
+                    // Restore the larger floor for later work-stealing decisions.
+                    mgr.min_segment_size =
+                        std::cmp::max(constants::MIN_SEGMENT_BYTES, total_size / target as u64);
+                    ids
+                };
+                for new_id in new_ids {
+                    let state = Arc::clone(&self.state);
+                    conn_tasks.lock().unwrap().push(tokio::spawn(async move {
+                        run_connection(state, new_id).await;
+                    }));
+                }
+            } else {
+                tracing::debug!("Explicit --connections=1: single connection");
+            }
+        } else if is_small_file {
             tracing::debug!(
                 "Small file ({} bytes < {} threshold): 1 connection, no measurement",
                 total_size,
@@ -1712,7 +1753,15 @@ async fn run_connection_work(state: Arc<SharedState>, conn_id: usize) {
                 }
                 tracing::warn!("Conn {conn_id}: {e}, retrying...");
                 if let Some(delay) = retry.next_delay() {
-                    tokio::time::sleep(delay).await;
+                    // Whatever the server asked for wins over our own backoff.
+                    let owed = crate::retry::remaining_server_backoff(
+                        state.server_backoff_until_ms.load(Ordering::Relaxed),
+                        std::time::SystemTime::now(),
+                    );
+                    if owed > delay {
+                        tracing::debug!("Conn {conn_id}: waiting {owed:?} as the server asked");
+                    }
+                    tokio::time::sleep(delay.max(owed)).await;
                 } else if state.rotate_url().await {
                     retry.reset();
                 } else {
@@ -1821,6 +1870,26 @@ async fn download_range(
     }
 
     if status != 206 && status != 200 {
+        // A server that says when to come back gets obeyed. Without this the
+        // header is ignored and a rate-limited host sees every worker's
+        // exponential backoff on top of each other.
+        if matches!(status.as_u16(), 429 | 503) {
+            if let Some(Ok(value)) = resp.headers().get("retry-after").map(|v| v.to_str()) {
+                if let Some(wait) =
+                    crate::retry::parse_retry_after(value, std::time::SystemTime::now())
+                {
+                    let deadline = crate::retry::server_backoff_deadline(wait);
+                    // Keep the later of the two, so a second 429 arriving
+                    // mid-wait cannot cut the first one's wait short.
+                    state
+                        .server_backoff_until_ms
+                        .fetch_max(deadline, Ordering::Relaxed);
+                    tracing::debug!(
+                        "Conn {conn_id}: server asked to retry after {wait:?} (HTTP {status})"
+                    );
+                }
+            }
+        }
         bail!("HTTP {status}");
     }
 

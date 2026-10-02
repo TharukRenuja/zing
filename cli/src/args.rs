@@ -38,7 +38,9 @@ pub struct Args {
     #[arg(
         long = "connections",
         short = 'N',
-        help = "Max parallel connections (default: adaptive, capped at 8)"
+        help = "Parallel connections. An explicit value is used as-is, at once. \
+                Without it, zing measures the transfer and adapts (capped at 8, \
+                and 1 connection for files under 200 MiB)"
     )]
     pub connections: Option<usize>,
 

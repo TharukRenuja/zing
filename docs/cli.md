@@ -148,7 +148,7 @@ here, and the behaviours that differ.
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `--connections` | `-N` | adaptive, max 8 | Max parallel connections per download |
+| `--connections` | `-N` | adaptive, max 8 | Parallel connections. Explicit values are used as-is, at once |
 | `--max-concurrent` | | 3 | Max concurrent downloads (0 = unlimited) |
 | `--connect-timeout` | | 30 | Connection timeout in seconds |
 | `--max-time` | | 300 | Maximum total transfer time in seconds |
