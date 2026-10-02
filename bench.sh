@@ -39,14 +39,20 @@ SELF_TEST_BYTES=3507952         # 3 MB for --self-test
 # Keep sizes under ~90 MB: on the free-data network Cloudflare answered 403 to
 # single downloads above that.
 #
-# Caveat when reading these results: zing uses a single connection for any file
-# under SMALL_FILE_THRESHOLD (200 MiB) and ignores -N entirely below it, so zing,
-# zing-auto and zing-n1 are the same single-stream download on every entry here.
-# aria2c, by contrast, splits from its -k min-split-size (20 MB default), so the
-# aria2c row uses several connections on these files. Only URLS_LARGE exercises
-# zing's segmentation and its adaptive ramp, because every entry there is over
-# 200 MiB. Read the default run as single-stream vs multi-stream, not as a
-# comparison of zing's connection choices.
+# Caveat when reading these results: in *automatic* mode zing uses a single
+# connection for any file under SMALL_FILE_THRESHOLD (200 MiB), so on every entry
+# here zing-auto and zing-n1 are the same single-stream download. The plain
+# `zing` row passes -N 4 and does segment these files, since an explicit count
+# bypasses the threshold. aria2c splits from its -k min-split-size (20 MB
+# default) and so uses several connections here too.
+#
+# So the default run compares zing's fixed 4 against aria2c's 4, plus two
+# single-stream rows. It does not exercise the adaptive ramp, which needs a file
+# over 200 MiB and therefore lives in URLS_LARGE.
+#
+# The useful thing to try on your own network, once per entry:
+#   CONNECTIONS=1 2 4 8 16 ./bench.sh
+# That is the measurement the automatic estimator is missing.
 URLS=(
   "Go-1.23.4|73645095|https://go.dev/dl/go1.23.4.linux-amd64.tar.gz"
   "GCC-13.2.0|87858592|https://ftp.gnu.org/gnu/gcc/gcc-13.2.0/gcc-13.2.0.tar.xz"
@@ -65,8 +71,10 @@ fi
 # --------------------------------------------------------------------------
 
 # Ranged on purpose, same as URLS: against a host that answers 200 to every
-# range, zing-auto, zing -N4 and zing-n1 all collapse to one connection and the
-# smoke test would pass without ever touching the adaptive path.
+# range, zing-auto and zing-n1 collapse to one connection and the smoke test
+# would pass without ever touching the adaptive path. At 3 MB this file is under
+# the 200 MiB automatic threshold anyway, so it checks that every flag is
+# accepted, not that segmentation happens.
 SELF_TEST_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz"
 
 DOWNLOADS="${DOWNLOADS:-}"

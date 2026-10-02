@@ -291,7 +291,7 @@ trace — `RUST_LOG` gives the same detail and more control, and `-q` overrides
 
 | zing flag | What it does |
 |-----------|--------------|
-| `-N`, `--connections N` | Parallel connections. An explicit value is used as-is, immediately. Without it, zing measures the transfer and adapts: capped at 8, and 1 connection for files under 200 MiB. |
+| `-N`, `--connections N` | Parallel connections (default: adaptive). |
 | `--max-concurrent N` | Run several downloads at once (default 3). |
 | `-r`, `--max-download-rate 2MB` | Cap throughput. |
 | `-b`, `--bwlimit '08:00,500KB 18:00,2MB'` | Bandwidth schedule over the day. |

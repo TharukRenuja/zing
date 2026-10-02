@@ -38,9 +38,7 @@ pub struct Args {
     #[arg(
         long = "connections",
         short = 'N',
-        help = "Parallel connections. An explicit value is used as-is, at once. \
-                Without it, zing measures the transfer and adapts (capped at 8, \
-                and 1 connection for files under 200 MiB)"
+        help = "Parallel connections (default: adaptive)"
     )]
     pub connections: Option<usize>,
 
@@ -474,7 +472,7 @@ pub enum Commands {
         #[arg(
             long = "connections",
             short = 'N',
-            help = "Max parallel connections per download (default: unlimited)"
+            help = "Parallel connections (default: adaptive)"
         )]
         connections: Option<usize>,
 
@@ -738,11 +736,7 @@ pub enum ScheduleAction {
         #[arg(long, short = 'W', help = "Output directory")]
         output_dir: Option<String>,
 
-        #[arg(
-            long,
-            short = 'N',
-            help = "Max parallel connections (default: unlimited)"
-        )]
+        #[arg(long, short = 'N', help = "Parallel connections (default: adaptive)")]
         connections: Option<usize>,
 
         #[arg(long, short = 'k', help = "Skip TLS verification")]
