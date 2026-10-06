@@ -177,17 +177,12 @@ pub async fn run_update() -> Result<()> {
             }
             // Find the extracted zing binary
             let zing_bin = if cfg!(windows) { "zing.exe" } else { "zing" };
-            let mut found = None;
-            for entry in std::fs::read_dir(&tmp)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name == zing_bin {
-                    found = Some(entry.path());
-                    break;
-                }
+            let bin_path = tmp.join(zing_bin);
+            if bin_path.try_exists()? {
+                bin_path
+            } else {
+                bail!("{zing_bin} not found in ZIP");
             }
-            found.ok_or_else(|| color_eyre::eyre::eyre!("{zing_bin} not found in ZIP"))?
         }
         _ => bail!("Unsupported archive format: {ext}"),
     };
@@ -203,27 +198,9 @@ pub async fn run_update() -> Result<()> {
     };
     let daemon_path = exe_dir.join(daemon_bin);
     if daemon_path.exists() {
-        let daemon_extracted = match ext {
-            "tar.gz" => {
-                let p = tmp.join(daemon_bin);
-                if p.exists() {
-                    Some(p)
-                } else {
-                    None
-                }
-            }
-            "zip" => {
-                let p = tmp.join(daemon_bin);
-                if p.exists() {
-                    Some(p)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(d) = daemon_extracted {
-            swap_binary(&d, &daemon_path)?;
+        let daemon_extracted = tmp.join(daemon_bin);
+        if daemon_extracted.exists() {
+            swap_binary(&daemon_extracted, &daemon_path)?;
             println!("  zing-daemon updated");
         } else if ext == "tar.gz" || ext == "zip" {
             println!("  zing-daemon not found in archive, skipping");

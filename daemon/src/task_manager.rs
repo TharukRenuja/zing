@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, Mutex, Semaphore};
 use zing_core::downloader::{ConflictPolicy, DownloadTask};
 use zing_core::engine::event::{EngineEvent, EventBus, TaskId};
 use zing_core::storage::ControlFile;
+use zing_core::util::run_hook;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PENDING_ID: AtomicU64 = AtomicU64::new(1);
@@ -1040,24 +1041,6 @@ impl TaskManager {
 impl Default for TaskManager {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-fn run_hook(cmd: &str, filepath: &str) {
-    // The filename is quoted rather than pasted in raw. In daemon mode the name
-    // can be chosen by the server through Content-Disposition, so an unquoted
-    // path containing shell syntax would run as a second command. The auth
-    // token does not help here: the user configured this hook themselves.
-    let expanded = cmd.replace("{}", &zing_core::util::shell_quote(filepath));
-    if let Ok(mut child) = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&expanded)
-        .env("ZING_DOWNLOAD_PATH", filepath)
-        .spawn()
-    {
-        let _ = child.wait();
-    } else {
-        tracing::warn!("Failed to run hook command: {cmd}");
     }
 }
 

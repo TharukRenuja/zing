@@ -325,17 +325,7 @@ async fn handle_add_uri(params: Option<Value>, manager: &TaskManager) -> RpcResp
         .and_then(|v| {
             v.as_array().map(|a| {
                 a.iter()
-                    .filter_map(|e| {
-                        let s = e.as_str()?;
-                        let mut parts = s.splitn(2, ':');
-                        let key = parts.next()?.trim().to_string();
-                        let val = parts.next()?.trim().to_string();
-                        if key.is_empty() || val.is_empty() {
-                            None
-                        } else {
-                            Some((key, val))
-                        }
-                    })
+                    .filter_map(|e| zing_core::util::parse_header(e.as_str()?))
                     .collect::<Vec<_>>()
             })
         })

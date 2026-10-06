@@ -9,7 +9,6 @@ use tokio::sync::oneshot;
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {
     pub method: String,
-    pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -202,7 +201,6 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> std::io::Result<Rec
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
-    let target = parts.next().unwrap_or_default().to_string();
 
     let mut headers = Vec::new();
     loop {
@@ -232,7 +230,6 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> std::io::Result<Rec
 
     Ok(RecordedRequest {
         method,
-        target,
         headers,
         body,
     })
@@ -263,7 +260,7 @@ async fn serve_response(
 ) -> Result<(), std::io::Error> {
     // HEAD gets headers only, never a body.
     if parsed.method.eq_ignore_ascii_case("HEAD") {
-        let mut out = format!(
+        let out = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\r\n",
             content.len()
         )

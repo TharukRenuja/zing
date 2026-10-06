@@ -35,6 +35,7 @@ use zing_core::downloader::DownloadTask;
 use zing_core::engine::event::{EngineEvent, EventBus};
 use zing_core::filename;
 use zing_core::http_method::{HttpMethod, RequestSpec};
+use zing_core::util::run_hook;
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -115,14 +116,11 @@ impl<'w> tracing_subscriber::fmt::MakeWriter<'w> for SuspendWriter {
 fn parse_headers(raw: &[String]) -> Vec<(String, String)> {
     raw.iter()
         .filter_map(|s| {
-            let mut parts = s.splitn(2, ':');
-            let key = parts.next()?.trim().to_string();
-            let val = parts.next()?.trim().to_string();
-            if key.is_empty() || val.is_empty() {
+            let parsed = zing_core::util::parse_header(s);
+            if parsed.is_none() && s.contains(':') {
                 tracing::warn!("ignoring invalid header: {s:?}");
-                return None;
             }
-            Some((key, val))
+            parsed
         })
         .collect()
 }
@@ -614,24 +612,6 @@ pub fn parse_netrc_for_url(url: &str, headers: &mut Vec<(String, String)>) {
     }
 }
 
-fn run_hook(cmd: &str, filepath: &str) {
-    // The filename is quoted rather than pasted in raw: it can come from a
-    // server's Content-Disposition header, so an unquoted path with shell
-    // syntax in it would run as a second command. ZING_DOWNLOAD_PATH is also
-    // exported for hooks that would rather read it than interpolate it.
-    let expanded = cmd.replace("{}", &zing_core::util::shell_quote(filepath));
-    if let Ok(mut child) = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&expanded)
-        .env("ZING_DOWNLOAD_PATH", filepath)
-        .spawn()
-    {
-        let _ = child.wait();
-    } else {
-        tracing::warn!("Failed to run hook command: {cmd}");
-    }
-}
-
 async fn download_with_progress(url: &str) -> Result<Vec<u8>> {
     let client = reqwest::Client::builder()
         .build()
@@ -733,7 +713,7 @@ fn sudo_install(src: &std::path::Path, name: &str) -> Result<()> {
 
 async fn run_pipe_mode(mode: &str, url: &str, _args: &Args) -> Result<()> {
     match mode {
-        "sh" | "run" | "bash" => {
+        "sh" | "run" | "bash" | "python" | "node" | "tar" => {
             let resp = reqwest::Client::builder()
                 .build()
                 .map_err(|e| color_eyre::eyre::eyre!("{e}"))?
@@ -741,12 +721,18 @@ async fn run_pipe_mode(mode: &str, url: &str, _args: &Args) -> Result<()> {
                 .send()
                 .await
                 .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-            let shell = if mode == "bash" { "bash" } else { "sh" };
-            let mut child = tokio::process::Command::new(shell)
-                .arg("-s")
+            let (command, command_args): (&str, &[&str]) = match mode {
+                "bash" => ("bash", &["-s"]),
+                "python" => ("python3", &[]),
+                "node" => ("node", &[]),
+                "tar" => ("tar", &["-xzf", "-"]),
+                _ => ("sh", &["-s"]),
+            };
+            let mut child = tokio::process::Command::new(command)
+                .args(command_args)
                 .stdin(std::process::Stdio::piped())
                 .spawn()
-                .map_err(|e| color_eyre::eyre::eyre!("Cannot spawn {shell}: {e}"))?;
+                .map_err(|e| color_eyre::eyre::eyre!("Cannot spawn {command}: {e}"))?;
             let mut stdin = child.stdin.take().unwrap();
             let mut stream = resp.bytes_stream();
             use futures::StreamExt;
@@ -757,87 +743,13 @@ async fn run_pipe_mode(mode: &str, url: &str, _args: &Args) -> Result<()> {
                     .map_err(|e| color_eyre::eyre::eyre!("Pipe error: {e}"))?;
             }
             drop(stdin);
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-            if !status.success() {
-                tracing::warn!("{shell} exited with {status}");
+            let status = child.wait().await;
+            if matches!(mode, "sh" | "run" | "bash") {
+                let status = status.map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+                if !status.success() {
+                    tracing::warn!("{command} exited with {status}");
+                }
             }
-        }
-        "python" => {
-            let resp = reqwest::Client::builder()
-                .build()
-                .map_err(|e| color_eyre::eyre::eyre!("{e}"))?
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-            let mut child = tokio::process::Command::new("python3")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| color_eyre::eyre::eyre!("Cannot spawn python3: {e}"))?;
-            let mut stdin = child.stdin.take().unwrap();
-            let mut stream = resp.bytes_stream();
-            use futures::StreamExt;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-                tokio::io::AsyncWriteExt::write_all(&mut stdin, &chunk)
-                    .await
-                    .map_err(|e| color_eyre::eyre::eyre!("Pipe error: {e}"))?;
-            }
-            drop(stdin);
-            let _ = child.wait().await;
-        }
-        "node" => {
-            let resp = reqwest::Client::builder()
-                .build()
-                .map_err(|e| color_eyre::eyre::eyre!("{e}"))?
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-            let mut child = tokio::process::Command::new("node")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| color_eyre::eyre::eyre!("Cannot spawn node: {e}"))?;
-            let mut stdin = child.stdin.take().unwrap();
-            let mut stream = resp.bytes_stream();
-            use futures::StreamExt;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-                tokio::io::AsyncWriteExt::write_all(&mut stdin, &chunk)
-                    .await
-                    .map_err(|e| color_eyre::eyre::eyre!("Pipe error: {e}"))?;
-            }
-            drop(stdin);
-            let _ = child.wait().await;
-        }
-        "tar" => {
-            let resp = reqwest::Client::builder()
-                .build()
-                .map_err(|e| color_eyre::eyre::eyre!("{e}"))?
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-            let mut child = tokio::process::Command::new("tar")
-                .arg("-xzf")
-                .arg("-")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| color_eyre::eyre::eyre!("Cannot spawn tar: {e}"))?;
-            let mut stdin = child.stdin.take().unwrap();
-            let mut stream = resp.bytes_stream();
-            use futures::StreamExt;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-                tokio::io::AsyncWriteExt::write_all(&mut stdin, &chunk)
-                    .await
-                    .map_err(|e| color_eyre::eyre::eyre!("Pipe error: {e}"))?;
-            }
-            drop(stdin);
-            let _ = child.wait().await;
         }
         "app" => {
             let fname = zing_core::filename::from_url(url);

@@ -15,17 +15,7 @@ pub fn human_bytes(bytes: u64) -> String {
 
 /// Format a speed in bytes/second (e.g. "5.0 MB/s").
 pub fn human_speed(bytes_per_sec: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    if bytes_per_sec == 0 {
-        return "0 B/s".to_string();
-    }
-    let mut b = bytes_per_sec as f64;
-    let mut unit = 0;
-    while b >= 1024.0 && unit < UNITS.len() - 1 {
-        b /= 1024.0;
-        unit += 1;
-    }
-    format!("{:.1} {}/s", b, UNITS[unit])
+    format!("{}/s", human_bytes(bytes_per_sec))
 }
 
 #[cfg(test)]

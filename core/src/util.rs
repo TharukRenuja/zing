@@ -16,6 +16,36 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
+/// Run a completion hook, substituting `{}` with the path and passing it as
+/// `ZING_DOWNLOAD_PATH`.
+///
+/// The path is quoted rather than pasted raw: it can come from a server's
+/// `Content-Disposition` header, so an unquoted path with shell syntax would
+/// run as a second command. `shell_quote` documents why.
+pub fn run_hook(cmd: &str, filepath: &str) {
+    let expanded = cmd.replace("{}", &shell_quote(filepath));
+    if let Ok(mut child) = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&expanded)
+        .env("ZING_DOWNLOAD_PATH", filepath)
+        .spawn()
+    {
+        let _ = child.wait();
+    } else {
+        tracing::warn!("Failed to run hook command: {cmd}");
+    }
+}
+
+/// Split a header at the first colon, rejecting empty names or values.
+pub fn parse_header(value: &str) -> Option<(String, String)> {
+    let (key, value) = value.split_once(':')?;
+    let (key, value) = (key.trim(), value.trim());
+    if key.is_empty() || value.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), value.to_string()))
+}
+
 /// Pre-allocate space for a file on disk.
 /// Uses `fallocate` on Linux, `F_PREALLOCATE` on macOS, and falls back
 /// to `set_len` (sparse files) on other platforms.
@@ -110,5 +140,19 @@ pub fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
         use std::io::{Seek, SeekFrom, Write};
         (&*file).seek(SeekFrom::Start(offset))?;
         (&*file).write_all(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_keep_colons_in_values_and_reject_empty_fields() {
+        assert_eq!(parse_header(" Referer: https://example.com:8080/a "),
+            Some(("Referer".into(), "https://example.com:8080/a".into())));
+        for invalid in ["", "missing-colon", ": value", "key: "] {
+            assert_eq!(parse_header(invalid), None);
+        }
     }
 }

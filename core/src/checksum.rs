@@ -4,26 +4,10 @@ use std::path::Path;
 
 pub fn hash_bytes(data: &[u8], kind: &HashKind) -> String {
     match kind {
-        HashKind::Md5 => {
-            let mut hasher = md5::Md5::new();
-            hasher.update(data);
-            hex_encode(&hasher.finalize())
-        }
-        HashKind::Sha1 => {
-            let mut hasher = sha1::Sha1::new();
-            hasher.update(data);
-            hex_encode(&hasher.finalize())
-        }
-        HashKind::Sha256 => {
-            let mut hasher = sha2::Sha256::new();
-            hasher.update(data);
-            hex_encode(&hasher.finalize())
-        }
-        HashKind::Sha512 => {
-            let mut hasher = sha2::Sha512::new();
-            hasher.update(data);
-            hex_encode(&hasher.finalize())
-        }
+        HashKind::Md5 => hex_encode(&md5::Md5::digest(data)),
+        HashKind::Sha1 => hex_encode(&sha1::Sha1::digest(data)),
+        HashKind::Sha256 => hex_encode(&sha2::Sha256::digest(data)),
+        HashKind::Sha512 => hex_encode(&sha2::Sha512::digest(data)),
     }
 }
 
@@ -72,67 +56,42 @@ pub fn hash_file(path: &Path, kind: &HashKind) -> Result<String, String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
 
+    match kind {
+        HashKind::Md5 => hash_reader::<md5::Md5>(&mut file),
+        HashKind::Sha1 => hash_reader::<sha1::Sha1>(&mut file),
+        HashKind::Sha256 => hash_reader::<sha2::Sha256>(&mut file),
+        HashKind::Sha512 => hash_reader::<sha2::Sha512>(&mut file),
+    }
+}
+
+fn hash_reader<D: Digest>(reader: &mut impl Read) -> Result<String, String> {
+    let mut hasher = D::new();
     let mut buf = [0u8; 65536];
-    let computed: String = match kind {
-        HashKind::Md5 => {
-            let mut hasher = md5::Md5::new();
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| format!("read error: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            hex_encode(&hasher.finalize())
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read error: {e}"))?;
+        if n == 0 {
+            break;
         }
-        HashKind::Sha1 => {
-            let mut hasher = sha1::Sha1::new();
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| format!("read error: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            hex_encode(&hasher.finalize())
-        }
-        HashKind::Sha256 => {
-            let mut hasher = sha2::Sha256::new();
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| format!("read error: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            hex_encode(&hasher.finalize())
-        }
-        HashKind::Sha512 => {
-            let mut hasher = sha2::Sha512::new();
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .map_err(|e| format!("read error: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            hex_encode(&hasher.finalize())
-        }
-    };
-    Ok(computed)
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_algorithms_match_across_multiple_read_buffers() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let data = vec![0x5a; 65536 * 2 + 17];
+        std::fs::write(file.path(), &data).unwrap();
+        for kind in [HashKind::Md5, HashKind::Sha1, HashKind::Sha256, HashKind::Sha512] {
+            assert_eq!(hash_file(file.path(), &kind).unwrap(), hash_bytes(&data, &kind));
+        }
+    }
 
     #[test]
     fn test_hex_encode() {

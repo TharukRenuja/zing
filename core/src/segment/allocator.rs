@@ -1,63 +1,9 @@
 use crate::constants;
 use crate::segment::manager::SegmentManager;
 
-pub struct SlowStartAllocator {
-    pub max_connections: Option<usize>,
-    batch_size: usize,
-    batch_launched: usize,
-}
+pub struct SlowStartAllocator;
 
 impl SlowStartAllocator {
-    pub fn new(max_connections: Option<usize>) -> Self {
-        Self {
-            max_connections,
-            batch_size: 1,
-            batch_launched: 0,
-        }
-    }
-
-    /// Returns the number of connections to launch in this batch.
-    pub fn next_batch_size(&self) -> usize {
-        self.batch_size
-    }
-
-    /// Advance to next batch (doubles).
-    pub fn advance_batch(&mut self) {
-        self.batch_launched += self.batch_size;
-        let limit = self.max_connections.unwrap_or(usize::MAX);
-        if self.batch_launched < limit {
-            self.batch_size = (self.batch_size * 2).min(limit - self.batch_launched);
-        } else {
-            self.batch_size = 0;
-        }
-    }
-
-    /// Returns true if all batches have been launched.
-    pub fn is_done(&self) -> bool {
-        let limit = self.max_connections.unwrap_or(usize::MAX);
-        self.batch_launched >= limit || self.batch_size == 0
-    }
-
-    /// The slow start sequence: 1, 2, 4, 8, ..., capped at max_connections.
-    /// If max_connections is None (unlimited), returns [1] (start with 1, monitor adds more).
-    pub fn batches(&self) -> Vec<usize> {
-        match self.max_connections {
-            Some(max) => {
-                let mut batches = Vec::new();
-                let mut remaining = max;
-                let mut batch = 1;
-                while remaining > 0 {
-                    let take = batch.min(remaining);
-                    batches.push(take);
-                    remaining -= take;
-                    batch *= 2;
-                }
-                batches
-            }
-            None => vec![1], // unlimited: start with 1, monitor splits as needed
-        }
-    }
-
     /// Given the total file size, split into chunks for the initial batch.
     /// Returns the total number of connections for the first batch (always 1),
     /// and the segment info for that batch.
@@ -156,6 +102,26 @@ mod tests {
         assert_eq!(
             SlowStartAllocator::calculate_optimal_conns(total, MIB, 0.1 * MIB, Some(4)),
             4
+        );
+    }
+
+    #[test]
+    fn a_probe_estimate_dominates_the_size_based_term() {
+        // This is the arithmetic behind the bug, recorded so it cannot drift:
+        // a probe reading of 34.5 MB/s against a 1 MB/s transfer divides to 35,
+        // which clamps to the cap and overrides what the size term had chosen.
+        // With a rate limit active the caller zeroes the estimate instead, which
+        // leaves the size-based term standing alone at 4.
+        let total = (500.0 * MIB) as u64;
+        assert_eq!(
+            SlowStartAllocator::calculate_optimal_conns(total, MIB, 34.5 * MIB, None),
+            constants::MAX_AUTO_CONNECTIONS,
+            "a large probe estimate should reach the cap"
+        );
+        assert_eq!(
+            SlowStartAllocator::calculate_optimal_conns(total, MIB, 0.0, None),
+            4,
+            "with no usable estimate the size-based term should stand alone"
         );
     }
 

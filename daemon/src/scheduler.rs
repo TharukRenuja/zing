@@ -55,16 +55,7 @@ fn default_connections() -> usize {
 
 fn parse_headers(raw: &[String]) -> Vec<(String, String)> {
     raw.iter()
-        .filter_map(|s| {
-            let mut parts = s.splitn(2, ':');
-            let key = parts.next()?.trim().to_string();
-            let val = parts.next()?.trim().to_string();
-            if key.is_empty() || val.is_empty() {
-                None
-            } else {
-                Some((key, val))
-            }
-        })
+        .filter_map(|s| zing_core::util::parse_header(s))
         .collect()
 }
 
@@ -83,28 +74,6 @@ impl Scheduler {
         Self {
             config_path,
             manager,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn with_config_path(mut self, path: PathBuf) -> Self {
-        self.config_path = path;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub async fn load_entries(&self) -> HashMap<String, ScheduleEntry> {
-        let content = match tokio::fs::read_to_string(&self.config_path).await {
-            Ok(c) => c,
-            Err(_) => return HashMap::new(),
-        };
-
-        match serde_json::from_str::<HashMap<String, ScheduleEntry>>(&content) {
-            Ok(entries) => entries,
-            Err(e) => {
-                tracing::warn!("Failed to parse schedule config: {e}");
-                HashMap::new()
-            }
         }
     }
 

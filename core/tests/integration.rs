@@ -364,7 +364,8 @@ async fn test_shutdown_while_paused_exits() {
     tokio::time::timeout(std::time::Duration::from_secs(10), handle)
         .await
         .expect("paused task did not exit after shutdown (TUI q would hang)")
-        .expect("task panicked");
+        .expect("task panicked")
+        .expect("task failed");
 }
 
 /// Test pause → save control file → resume via new task from control file.

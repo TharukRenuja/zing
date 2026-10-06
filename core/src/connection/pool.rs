@@ -1,9 +1,8 @@
 use crate::cookie_store::ZingCookieStore;
 use crate::engine::event::{EngineEvent, EventBus, TaskId};
 use crate::http_method::{HttpMethod, RequestBody};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Protocol {
@@ -22,16 +21,9 @@ impl std::fmt::Display for Protocol {
     }
 }
 
-struct PoolMetrics {
-    requests_total: AtomicU64,
-    h2_streams_created: AtomicU64,
-}
-
 pub struct ConnectionPool {
     client: reqwest::Client,
-    metrics: Arc<PoolMetrics>,
     event_bus: Option<EventBus>,
-    created_at: Instant,
     headers: Vec<(String, String)>,
     /// Content-Type applied to request bodies that carry no explicit header.
     content_type: Option<String>,
@@ -142,12 +134,7 @@ impl ConnectionPool {
 
         Self {
             client,
-            metrics: Arc::new(PoolMetrics {
-                requests_total: AtomicU64::new(0),
-                h2_streams_created: AtomicU64::new(0),
-            }),
             event_bus: None,
-            created_at: Instant::now(),
             headers: Vec::new(),
             content_type: None,
             cookie_jar,
@@ -206,8 +193,6 @@ impl ConnectionPool {
         body: Option<&RequestBody>,
         task_id: TaskId,
     ) -> anyhow::Result<ConnectionResponse> {
-        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-
         let verb = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow::anyhow!("Invalid HTTP method: {method}"))?;
         let mut req = self.client.request(verb, url);
@@ -236,12 +221,6 @@ impl ConnectionPool {
         let resp = req.send().await?;
 
         let protocol = Self::detect_protocol(&resp);
-        if protocol == Protocol::Http2 {
-            self.metrics
-                .h2_streams_created
-                .fetch_add(1, Ordering::Relaxed);
-        }
-
         self.emit_connection(task_id, &protocol);
 
         Ok(ConnectionResponse { resp, protocol })
@@ -270,20 +249,6 @@ impl ConnectionPool {
         &self.headers
     }
 
-    pub fn metrics_summary(&self) -> String {
-        let elapsed = self.created_at.elapsed().as_secs_f64();
-        let reqs = self.metrics.requests_total.load(Ordering::Relaxed);
-        let h2 = self.metrics.h2_streams_created.load(Ordering::Relaxed);
-        let rate = if elapsed > 0.0 {
-            reqs as f64 / elapsed
-        } else {
-            0.0
-        };
-        format!(
-            "pool: {reqs} reqs ({rate:.1}/s), {h2} HTTP/2, {}s uptime",
-            elapsed as u64
-        )
-    }
 }
 
 pub struct ConnectionResponse {

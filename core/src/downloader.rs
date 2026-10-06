@@ -617,14 +617,27 @@ impl DownloadTask {
         )
         .await;
 
-        self.state.probe_bandwidth_estimate.store(
-            profile.bandwidth_estimate.unwrap_or(0.0) as u64,
-            Ordering::Relaxed,
-        );
-        self.state.bandwidth_estimate.store(
-            profile.bandwidth_estimate.unwrap_or(0.0) as u64,
-            Ordering::Relaxed,
-        );
+        // The probe's client is not the rate limiter, so with -r set it measures
+        // the raw link while the transfer it is sizing is capped. Dividing one
+        // by the other is not a headroom estimate: on a 2 MB/s cap it read
+        // "probe 34.5 MB/s, measured 3.5 MB/s", gave probe_based = 10, and
+        // automatic selection opened 8 connections to deliver 2 MB/s -- the same
+        // wall time as 1, for none of the extra connections being needed. There
+        // is no honest ratio to form here, so form none and let the size-based
+        // term stand on its own.
+        let probe_bw = if self.state.rate_limiter.is_some() {
+            tracing::debug!("Rate limiting is active; discarding the unthrottled probe estimate");
+            0.0
+        } else {
+            profile.bandwidth_estimate.unwrap_or(0.0)
+        };
+
+        self.state
+            .probe_bandwidth_estimate
+            .store(probe_bw as u64, Ordering::Relaxed);
+        self.state
+            .bandwidth_estimate
+            .store(probe_bw as u64, Ordering::Relaxed);
 
         // Mirror probing: if mirrors are configured, probe them all and sort by RTT
         {
