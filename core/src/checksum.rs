@@ -88,8 +88,16 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let data = vec![0x5a; 65536 * 2 + 17];
         std::fs::write(file.path(), &data).unwrap();
-        for kind in [HashKind::Md5, HashKind::Sha1, HashKind::Sha256, HashKind::Sha512] {
-            assert_eq!(hash_file(file.path(), &kind).unwrap(), hash_bytes(&data, &kind));
+        for kind in [
+            HashKind::Md5,
+            HashKind::Sha1,
+            HashKind::Sha256,
+            HashKind::Sha512,
+        ] {
+            assert_eq!(
+                hash_file(file.path(), &kind).unwrap(),
+                hash_bytes(&data, &kind)
+            );
         }
     }
 

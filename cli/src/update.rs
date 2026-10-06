@@ -433,8 +433,7 @@ async fn fetch_latest_tag() -> Option<String> {
 }
 
 fn cache_path() -> PathBuf {
-    let config_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    config_dir.join("zing").join(CACHE_FILE)
+    zing_core::util::config_path().with_file_name(CACHE_FILE)
 }
 
 #[allow(dead_code)]

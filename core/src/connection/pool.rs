@@ -248,7 +248,6 @@ impl ConnectionPool {
     pub fn header_list(&self) -> &[(String, String)] {
         &self.headers
     }
-
 }
 
 pub struct ConnectionResponse {

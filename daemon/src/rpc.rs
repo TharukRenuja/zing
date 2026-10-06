@@ -264,7 +264,7 @@ async fn handle_add_uri(params: Option<Value>, manager: &TaskManager) -> RpcResp
         .and_then(|v| v.as_str().map(String::from))
         .filter(|s| !s.is_empty());
     let config_dir = || -> Option<String> {
-        let path = dirs::config_dir()?.join("zing").join("config.json");
+        let path = zing_core::util::config_path();
         let content = std::fs::read_to_string(&path).ok()?;
         let v: serde_json::Value = serde_json::from_str(&content).ok()?;
         v.get("download_dir")
@@ -739,10 +739,7 @@ async fn handle_pending_confirmations(manager: &TaskManager) -> RpcResponse {
 }
 
 fn config_path() -> std::path::PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("zing")
-        .join("config.json")
+    zing_core::util::config_path()
 }
 
 async fn handle_get_config() -> RpcResponse {

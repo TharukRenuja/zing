@@ -105,6 +105,5 @@ impl Config {
 }
 
 fn default_config_path() -> Option<PathBuf> {
-    let config_dir = dirs::config_dir()?;
-    Some(config_dir.join("zing").join("config.json"))
+    Some(zing_core::util::config_path())
 }

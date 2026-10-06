@@ -130,10 +130,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// Read `max_concurrent_downloads` from the CLI config file (0 = unlimited,
 /// absent = default of 3).
 async fn read_max_concurrent() -> usize {
-    let path = dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("zing")
-        .join("config.json");
+    let path = zing_core::util::config_path();
     let content = match tokio::fs::read_to_string(&path).await {
         Ok(c) => c,
         Err(_) => return 3,

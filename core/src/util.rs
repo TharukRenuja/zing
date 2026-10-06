@@ -36,6 +36,27 @@ pub fn run_hook(cmd: &str, filepath: &str) {
     }
 }
 
+/// Canonical location of the per-user JSON config file.
+pub fn config_path() -> std::path::PathBuf {
+    config_dir().join("config.json")
+}
+
+/// Canonical location of the schedule file.
+pub fn schedule_path() -> std::path::PathBuf {
+    config_dir().join("schedule.json")
+}
+
+fn config_dir() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("zing")
+}
+
+/// Session persistence path.
+pub fn session_path() -> std::path::PathBuf {
+    config_dir().join("session.json")
+}
+
 /// Split a header at the first colon, rejecting empty names or values.
 pub fn parse_header(value: &str) -> Option<(String, String)> {
     let (key, value) = value.split_once(':')?;
@@ -149,8 +170,10 @@ mod tests {
 
     #[test]
     fn headers_keep_colons_in_values_and_reject_empty_fields() {
-        assert_eq!(parse_header(" Referer: https://example.com:8080/a "),
-            Some(("Referer".into(), "https://example.com:8080/a".into())));
+        assert_eq!(
+            parse_header(" Referer: https://example.com:8080/a "),
+            Some(("Referer".into(), "https://example.com:8080/a".into()))
+        );
         for invalid in ["", "missing-colon", ": value", "key: "] {
             assert_eq!(parse_header(invalid), None);
         }

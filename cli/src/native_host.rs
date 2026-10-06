@@ -151,10 +151,7 @@ fn ok(result: Value) -> Value {
 }
 
 fn get_default_dir() -> Value {
-    let config_path = dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("zing")
-        .join("config.json");
+    let config_path = zing_core::util::config_path();
     let dir = std::fs::read_to_string(&config_path)
         .ok()
         .and_then(|c| serde_json::from_str::<Value>(&c).ok())
@@ -184,10 +181,7 @@ fn set_default_dir(msg: &Value) -> Value {
     let Some(path) = path else {
         return err("missing or empty 'dir'".to_string());
     };
-    let config_path = dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("zing")
-        .join("config.json");
+    let config_path = zing_core::util::config_path();
     let mut config = std::fs::read_to_string(&config_path)
         .ok()
         .and_then(|c| serde_json::from_str::<Value>(&c).ok())

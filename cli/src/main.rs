@@ -2281,10 +2281,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
 }
 
 fn schedule_config_path() -> std::path::PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("zing")
-        .join("schedule.json")
+    zing_core::util::schedule_path()
 }
 
 #[cfg(not(windows))]
@@ -2739,10 +2736,7 @@ async fn run_schedule(_args: &Args, sched: &args::ScheduleArgs) -> Result<()> {
 }
 
 fn config_path() -> std::path::PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("zing")
-        .join("config.json")
+    zing_core::util::config_path()
 }
 
 async fn run_config(conf: &args::ConfigArgs) -> Result<()> {

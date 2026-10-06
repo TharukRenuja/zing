@@ -66,10 +66,7 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(manager: TaskManager) -> Self {
-        let config_path = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("zing")
-            .join("schedule.json");
+        let config_path = zing_core::util::schedule_path();
 
         Self {
             config_path,

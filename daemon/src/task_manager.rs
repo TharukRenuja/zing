@@ -238,10 +238,7 @@ impl std::fmt::Debug for TaskManager {
 
 impl TaskManager {
     pub fn new() -> Self {
-        let session_path = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("zing")
-            .join("session.json");
+        let session_path = zing_core::util::session_path();
         Self {
             tasks: Arc::new(Mutex::new(HashMap::new())),
             cancel_txs: Arc::new(Mutex::new(HashMap::new())),
