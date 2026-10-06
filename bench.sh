@@ -51,7 +51,7 @@ SELF_TEST_BYTES=3507952         # 3 MB for --self-test
 # over 200 MiB and therefore lives in URLS_LARGE.
 #
 # The useful thing to try on your own network, once per entry:
-#   CONNECTIONS=1 2 4 8 16 ./bench.sh
+#   for c in 1 2 4 8 16; do CONNECTIONS=$c ./bench.sh; done
 # That is the measurement the automatic estimator is missing.
 URLS=(
   "Go-1.23.4|73645095|https://go.dev/dl/go1.23.4.linux-amd64.tar.gz"
