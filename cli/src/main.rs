@@ -1038,6 +1038,22 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
     }
     #[cfg(not(feature = "tui"))]
     let _ = logs;
+    // The weekly update check only used to surface inside `zing list`. Show it
+    // for plain downloads too, but never let a slow network stall the fetch.
+    if args.command.is_none() && !args.quiet && !args.pipe.is_some() {
+        let cfg = Config::load(None);
+        if let Ok(Some(version)) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            update::check_for_update(&cfg),
+        )
+        .await
+        {
+            println!(
+                "Update available: {version} (you have v{}) — run 'zing update'",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+    }
     match args.command {
         Some(Commands::Daemon(ref daemon_args)) => {
             return match daemon_args.action {
@@ -3075,16 +3091,16 @@ async fn run_list() -> Result<()> {
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                if tasks.is_empty() {
-                    println!("No downloads.");
-                    return Ok(());
-                }
                 let cfg = Config::load(None);
                 if let Some(version) = update::check_for_update(&cfg).await {
                     println!(
                         "Update available: {version} (you have v{}) — run 'zing update'",
                         env!("CARGO_PKG_VERSION")
                     );
+                }
+                if tasks.is_empty() {
+                    println!("No downloads.");
+                    return Ok(());
                 }
 
                 let green = "\x1b[32m";

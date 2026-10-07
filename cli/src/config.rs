@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-#[derive(Debug, serde::Deserialize, serde::Serialize, Default)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct Config {
     #[serde(default)]
     pub download_dir: Option<PathBuf>,
@@ -88,6 +88,37 @@ fn default_true_bool() -> bool {
 }
 fn default_retry_after_max_seconds() -> u64 {
     300
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            download_dir: None,
+            prompt_location: false,
+            update_check_interval_days: default_update_interval(),
+            end_game: None,
+            throttle_reprobe: None,
+            max_concurrent_downloads: None,
+            default_connections: None,
+            connect_timeout: None,
+            max_transfer_time: None,
+            retry_count: None,
+            retry_wait_ms: None,
+            default_proxy: None,
+            default_rate_limit: None,
+            bwlimit_schedule: None,
+            auto_rename: None,
+            allow_overwrite: None,
+            content_disposition: None,
+            active_hours_from: None,
+            active_hours_to: None,
+            clipboard_monitor: false,
+            download_categories: true,
+            post_download_action: None,
+            auto: AutoConfig::default(),
+            retry_after_max_seconds: default_retry_after_max_seconds(),
+        }
+    }
 }
 
 fn default_update_interval() -> Option<u64> {

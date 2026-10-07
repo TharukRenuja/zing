@@ -418,7 +418,11 @@ fn version_cmp(a: &str, b: &str) -> Ordering {
 }
 
 async fn fetch_latest_tag() -> Option<String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    // Tests/debug point at a local stub; production hits the real endpoint.
+    let url = match std::env::var("ZING_UPDATE_CHECK_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => format!("https://api.github.com/repos/{REPO}/releases/latest"),
+    };
     let client = reqwest::Client::builder()
         .user_agent("zing-update")
         .timeout(Duration::from_secs(10))
