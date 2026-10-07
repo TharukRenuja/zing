@@ -5,7 +5,24 @@ use std::time::{Duration, SystemTime};
 ///
 /// A `Retry-After` of a day would otherwise strand a task until `--max-time`
 /// fires. Backoff stays in charge past this point.
-pub const MAX_SERVER_BACKOFF: Duration = Duration::from_secs(300);
+pub const DEFAULT_MAX_SERVER_BACKOFF: Duration = Duration::from_secs(300);
+
+static MAX_SERVER_BACKOFF_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_MAX_SERVER_BACKOFF.as_millis() as u64);
+
+/// Override the cap applied to `Retry-After`. Values of 0 are rejected and
+/// leave the current cap unchanged, so a misconfigured "no wait" cannot
+/// accidentally strand or hot-loop a transfer.
+pub fn set_max_server_backoff(d: Duration) {
+    let ms = d.as_millis() as u64;
+    if ms > 0 {
+        MAX_SERVER_BACKOFF_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn max_server_backoff() -> Duration {
+    Duration::from_millis(MAX_SERVER_BACKOFF_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// Parse a `Retry-After` header value into a wait.
 ///
@@ -21,7 +38,7 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
         return None;
     }
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds).min(MAX_SERVER_BACKOFF));
+        return Some(Duration::from_secs(seconds).min(max_server_backoff()));
     }
     let target = httpdate::parse_http_date(value).ok()?;
     // A date already in the past means retry now, not never.
@@ -43,7 +60,7 @@ pub fn remaining_server_backoff(deadline_ms: u64, now: SystemTime) -> Duration {
     if deadline_ms <= now_ms {
         return Duration::ZERO;
     }
-    Duration::from_millis(deadline_ms - now_ms).min(MAX_SERVER_BACKOFF)
+    Duration::from_millis(deadline_ms - now_ms).min(max_server_backoff())
 }
 
 /// Convert a wait into the absolute epoch-millis deadline used to store it.
@@ -158,7 +175,7 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH;
         assert_eq!(
             parse_retry_after("86400", now),
-            Some(MAX_SERVER_BACKOFF),
+            Some(max_server_backoff()),
             "a day should be clamped, not obeyed"
         );
     }
@@ -179,17 +196,20 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000);
         assert_eq!(
             remaining_server_backoff(2_500_000, now),
-            Duration::from_millis(500_000).min(MAX_SERVER_BACKOFF)
+            Duration::from_millis(500_000).min(max_server_backoff())
         );
     }
 
     #[test]
     fn a_deadline_beyond_the_cap_is_clamped() {
         // The cap applies to the wait actually taken, not just to what a header
-        // is parsed into, so a long deadline cannot outlive MAX_SERVER_BACKOFF.
+        // is parsed into, so a long deadline cannot outlive the cap.
         let now = SystemTime::UNIX_EPOCH;
         let far = server_backoff_deadline(Duration::from_secs(10_000));
-        assert_eq!(remaining_server_backoff(far, now), MAX_SERVER_BACKOFF);
+        assert_eq!(
+            remaining_server_backoff(far, now),
+            DEFAULT_MAX_SERVER_BACKOFF
+        );
     }
 
     #[test]

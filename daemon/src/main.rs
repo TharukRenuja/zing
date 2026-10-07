@@ -127,6 +127,12 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+fn read_retry_after_max_seconds() -> Option<u64> {
+    let content = std::fs::read_to_string(zing_core::util::config_path()).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&content).ok()?;
+    v.get("retry_after_max_seconds").and_then(|x| x.as_u64())
+}
+
 /// Read `max_concurrent_downloads` from the CLI config file (0 = unlimited,
 /// absent = default of 3).
 async fn read_max_concurrent() -> usize {
@@ -147,6 +153,10 @@ async fn read_max_concurrent() -> usize {
 
 async fn run_daemon(stop_signal: Option<tokio::sync::oneshot::Receiver<()>>) {
     tracing::info!("zing daemon starting (PID {})", std::process::id());
+
+    if let Some(cap) = read_retry_after_max_seconds() {
+        zing_core::retry::set_max_server_backoff(std::time::Duration::from_secs(cap));
+    }
 
     let addr = transport::default_addr();
 

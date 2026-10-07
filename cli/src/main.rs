@@ -1030,6 +1030,12 @@ fn main() -> Result<()> {
 }
 
 async fn run(args: Args, logs: LogHandle) -> Result<()> {
+    {
+        let cap = Config::load(None).retry_after_max_seconds;
+        if cap > 0 {
+            zing_core::retry::set_max_server_backoff(std::time::Duration::from_secs(cap));
+        }
+    }
     #[cfg(not(feature = "tui"))]
     let _ = logs;
     match args.command {
@@ -1451,6 +1457,12 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                         spec.clone(),
                     ));
                     task.set_conflict_policy(conflict_policy.clone());
+                    let auto = &cfg.auto;
+                    task.set_auto_tuning(
+                        Some(auto.max_connections),
+                        Some(auto.single_connection_below_mib),
+                        Some(auto.discard_probe_when_rate_limited),
+                    );
                     Ok(task)
                 };
 
@@ -2075,6 +2087,11 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 spec.as_ref().clone(),
             );
             task.set_conflict_policy(conflict_policy.clone());
+            task.set_auto_tuning(
+                Some(cfg.auto.max_connections),
+                Some(cfg.auto.single_connection_below_mib),
+                Some(cfg.auto.discard_probe_when_rate_limited),
+            );
             if digest {
                 if let Some(ref creds) = user_creds {
                     if let Some((u, p)) = creds.split_once(':') {
@@ -2739,6 +2756,52 @@ fn config_path() -> std::path::PathBuf {
     zing_core::util::config_path()
 }
 
+/// Set `parent.child` (or just `key` when there is no dot) in the config JSON.
+fn set_dotted(cfg: &mut serde_json::Value, key: &str, value: serde_json::Value) {
+    let mut parts = key.split('.');
+    let first = parts.next().unwrap_or(key);
+    match parts.next() {
+        None => {
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.insert(first.to_string(), value);
+            }
+        }
+        Some(second) => {
+            if let Some(parent) = cfg.as_object_mut().and_then(|o| {
+                o.entry(first.to_string())
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+            }) {
+                parent.insert(second.to_string(), value);
+            }
+        }
+    }
+}
+
+/// Read a dotted key from the config JSON; `None` when absent.
+fn get_dotted<'a>(cfg: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    let mut parts = key.split('.');
+    let first = parts.next().unwrap_or(key);
+    match parts.next() {
+        None => cfg.get(first),
+        Some(second) => cfg.get(first)?.get(second),
+    }
+}
+
+/// Remove a dotted key, returning whether it existed.
+fn delete_dotted(cfg: &mut serde_json::Value, key: &str) -> bool {
+    let mut parts = key.split('.');
+    let first = parts.next().unwrap_or(key);
+    match parts.next() {
+        None => cfg.as_object_mut().and_then(|o| o.remove(first)).is_some(),
+        Some(second) => cfg
+            .get_mut(first)
+            .and_then(|o| o.as_object_mut())
+            .and_then(|o| o.remove(second))
+            .is_some(),
+    }
+}
+
 async fn run_config(conf: &args::ConfigArgs) -> Result<()> {
     let path = config_path();
     let dir = path.parent().unwrap();
@@ -2760,7 +2823,7 @@ async fn run_config(conf: &args::ConfigArgs) -> Result<()> {
             // Try parsing value as JSON (number, bool, null) else treat as string
             let parsed: serde_json::Value =
                 serde_json::from_str(value).unwrap_or(serde_json::Value::String(value.clone()));
-            cfg[key] = parsed;
+            set_dotted(&mut cfg, key, parsed);
             tokio::fs::write(&path, serde_json::to_string_pretty(&cfg)?).await?;
             println!("Set config: {} = {} (in {})", key, value, path.display());
         }
@@ -2770,7 +2833,7 @@ async fn run_config(conf: &args::ConfigArgs) -> Result<()> {
                 .unwrap_or_else(|_| "{}".to_string());
             let cfg: serde_json::Value =
                 serde_json::from_str(&content).unwrap_or(serde_json::json!({}));
-            match cfg.get(key) {
+            match get_dotted(&cfg, key) {
                 Some(v) => println!("{} = {}", key, v),
                 None => eprintln!("Config key '{}' not found", key),
             }
@@ -2781,11 +2844,7 @@ async fn run_config(conf: &args::ConfigArgs) -> Result<()> {
                 .unwrap_or_else(|_| "{}".to_string());
             let mut cfg: serde_json::Value =
                 serde_json::from_str(&content).unwrap_or(serde_json::json!({}));
-            if cfg
-                .as_object_mut()
-                .map(|o| o.remove(key).is_some())
-                .unwrap_or(false)
-            {
+            if delete_dotted(&mut cfg, key) {
                 tokio::fs::write(&path, serde_json::to_string_pretty(&cfg)?).await?;
                 println!("Removed config key: {}", key);
             } else {
@@ -2830,6 +2889,16 @@ async fn run_config_edit() -> Result<()> {
         .map(|v| if v { "enabled" } else { "disabled" })
         .unwrap_or("default (enabled)");
     println!("  throttle_reprobe:         {throttle_str}");
+    println!("  auto.max_connections: {}", cfg.auto.max_connections);
+    println!(
+        "  auto.single_connection_below_mib: {}",
+        cfg.auto.single_connection_below_mib
+    );
+    println!(
+        "  auto.discard_probe_when_rate_limited: {}",
+        cfg.auto.discard_probe_when_rate_limited
+    );
+    println!("  retry_after_max_seconds: {}", cfg.retry_after_max_seconds);
     println!(
         "  max_concurrent_downloads: {}",
         cfg.max_concurrent_downloads

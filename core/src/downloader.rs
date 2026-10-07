@@ -112,6 +112,10 @@ struct SharedState {
     pub digest_auth: bool,
     pub auth_credentials: tokio::sync::Mutex<Option<(String, String)>>,
     pub conflict_policy: std::sync::Mutex<ConflictPolicy>,
+    /// Auto-tuning policy: None leaves the compiled-in default alone.
+    pub auto_max_connections: AtomicUsize,
+    pub auto_small_threshold: AtomicU64,
+    pub discard_probe_bw_when_limited: AtomicBool,
 }
 
 impl SharedState {
@@ -244,6 +248,26 @@ impl DownloadTask {
     /// Set how to resolve a conflict when the target file already exists.
     pub fn set_conflict_policy(&self, policy: ConflictPolicy) {
         *self.state.conflict_policy.lock().unwrap() = policy;
+    }
+
+    /// Override the automatic-mode policy. `None` means "use the compiled-in
+    /// defaults", so calling with `None` for any field is a no-op.
+    pub fn set_auto_tuning(
+        &self,
+        max_auto_connections: Option<usize>,
+        small_file_threshold: Option<u64>,
+        discard_probe_bw_when_limited: Option<bool>,
+    ) {
+        self.state
+            .auto_max_connections
+            .store(max_auto_connections.unwrap_or(0), Ordering::Relaxed);
+        self.state
+            .auto_small_threshold
+            .store(small_file_threshold.unwrap_or(0), Ordering::Relaxed);
+        self.state.discard_probe_bw_when_limited.store(
+            discard_probe_bw_when_limited.unwrap_or(true),
+            Ordering::Relaxed,
+        );
     }
 
     /// Pause the download. In-flight reads finish their current chunk, but
@@ -459,6 +483,9 @@ impl DownloadTask {
                 digest_auth,
                 auth_credentials: tokio::sync::Mutex::new(None),
                 conflict_policy: std::sync::Mutex::new(ConflictPolicy::default()),
+                auto_max_connections: AtomicUsize::new(0),
+                auto_small_threshold: AtomicU64::new(0),
+                discard_probe_bw_when_limited: AtomicBool::new(true),
             }),
         }
     }
@@ -625,7 +652,12 @@ impl DownloadTask {
         // wall time as 1, for none of the extra connections being needed. There
         // is no honest ratio to form here, so form none and let the size-based
         // term stand on its own.
-        let probe_bw = if self.state.rate_limiter.is_some() {
+        let probe_bw = if self
+            .state
+            .discard_probe_bw_when_limited
+            .load(Ordering::Relaxed)
+            && self.state.rate_limiter.is_some()
+        {
             tracing::debug!("Rate limiting is active; discarding the unthrottled probe estimate");
             0.0
         } else {
@@ -869,7 +901,11 @@ impl DownloadTask {
         let conn_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
 
-        let is_small_file = total_size < constants::SMALL_FILE_THRESHOLD;
+        let auto_threshold = match self.state.auto_small_threshold.load(Ordering::Relaxed) {
+            0 => constants::SMALL_FILE_THRESHOLD,
+            t => t,
+        };
+        let is_small_file = total_size < auto_threshold;
 
         // Spawn connection 0 (always)
         let state = Arc::clone(&self.state);
@@ -917,7 +953,7 @@ impl DownloadTask {
             tracing::debug!(
                 "Small file ({} bytes < {} threshold): 1 connection, no measurement",
                 total_size,
-                constants::SMALL_FILE_THRESHOLD,
+                auto_threshold,
             );
         } else {
             // Large file: measure real speed of connection 0, then decide optimal count
@@ -957,7 +993,11 @@ impl DownloadTask {
                 {
                     let mut mgr = self.state.segment_mgr.lock().await;
                     if mgr.max_connections.is_none() {
-                        mgr.max_connections = Some(constants::MAX_AUTO_CONNECTIONS);
+                        let cap = match self.state.auto_max_connections.load(Ordering::Relaxed) {
+                            0 => constants::MAX_AUTO_CONNECTIONS,
+                            c => c,
+                        };
+                        mgr.max_connections = Some(cap);
                     }
                     mgr.min_segment_size = constants::MIN_SEGMENT_BYTES;
                 }

@@ -46,6 +46,48 @@ pub struct Config {
     pub download_categories: bool,
     #[serde(default)]
     pub post_download_action: Option<String>,
+    /// Automatic-mode tuning. Nested so users can discover the controls
+    /// as a group rather than scanning a flat list of `auto_*` keys.
+    #[serde(default)]
+    pub auto: AutoConfig,
+    #[serde(default = "default_retry_after_max_seconds")]
+    pub retry_after_max_seconds: u64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct AutoConfig {
+    /// Upper bound on connections when no explicit `-N` is given.
+    #[serde(default = "default_max_auto_connections")]
+    pub max_connections: usize,
+    /// Files smaller than this in auto mode use a single connection.
+    #[serde(default = "default_auto_small_mib")]
+    pub single_connection_below_mib: u64,
+    /// Under a rate limit the probe is meaningless; discard its estimate.
+    #[serde(default = "default_true_bool")]
+    pub discard_probe_when_rate_limited: bool,
+}
+
+impl Default for AutoConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: default_max_auto_connections(),
+            single_connection_below_mib: default_auto_small_mib(),
+            discard_probe_when_rate_limited: true,
+        }
+    }
+}
+
+fn default_max_auto_connections() -> usize {
+    8
+}
+fn default_auto_small_mib() -> u64 {
+    200
+}
+fn default_true_bool() -> bool {
+    true
+}
+fn default_retry_after_max_seconds() -> u64 {
+    300
 }
 
 fn default_update_interval() -> Option<u64> {

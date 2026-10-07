@@ -228,6 +228,29 @@ pub struct TaskManager {
     session_path: PathBuf,
     semaphore: Arc<Mutex<Option<Arc<Semaphore>>>>,
     pending_confirmations: Arc<Mutex<HashMap<u64, serde_json::Value>>>,
+    auto_max_connections: Option<usize>,
+    auto_small_threshold: Option<u64>,
+    discard_probe_when_limited: Option<bool>,
+}
+
+/// Auto-tuning knobs, read from the same config file the CLI uses. Defaults
+/// are the compiled-in values, so an absent file changes nothing.
+fn read_auto_tuning() -> (Option<usize>, Option<u64>, Option<bool>) {
+    let path = zing_core::util::config_path();
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return (None, None, None);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return (None, None, None);
+    };
+    let auto = v.get("auto");
+    let num = |k: &str| auto.and_then(|a| a.get(k)).and_then(|x| x.as_u64());
+    (
+        num("max_connections").map(|n| n as usize),
+        num("single_connection_below_mib"),
+        auto.and_then(|a| a.get("discard_probe_when_rate_limited"))
+            .and_then(|x| x.as_bool()),
+    )
 }
 
 impl std::fmt::Debug for TaskManager {
@@ -239,6 +262,8 @@ impl std::fmt::Debug for TaskManager {
 impl TaskManager {
     pub fn new() -> Self {
         let session_path = zing_core::util::session_path();
+        let (auto_max_connections, auto_small_threshold, discard_probe_when_limited) =
+            read_auto_tuning();
         Self {
             tasks: Arc::new(Mutex::new(HashMap::new())),
             cancel_txs: Arc::new(Mutex::new(HashMap::new())),
@@ -248,6 +273,9 @@ impl TaskManager {
             session_path,
             semaphore: Arc::new(Mutex::new(None)),
             pending_confirmations: Arc::new(Mutex::new(HashMap::new())),
+            auto_max_connections,
+            auto_small_threshold,
+            discard_probe_when_limited,
         }
     }
 
@@ -565,6 +593,9 @@ impl TaskManager {
         let hook_complete = info.on_download_complete.clone();
         let hook_error = info.on_download_error.clone();
         let opts = info.opts.clone();
+        let auto_max_connections = self.auto_max_connections;
+        let auto_small_threshold = self.auto_small_threshold;
+        let discard_probe_when_limited = self.discard_probe_when_limited;
 
         let handles_arc = Arc::clone(&self.worker_handles);
 
@@ -675,6 +706,11 @@ impl TaskManager {
             } else {
                 ConflictPolicy::Overwrite
             });
+            task.set_auto_tuning(
+                auto_max_connections,
+                auto_small_threshold,
+                discard_probe_when_limited,
+            );
 
             // Store the DownloadTask so pause_task can call task.pause()
             // instead of sending a shutdown signal.
