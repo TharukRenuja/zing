@@ -2862,45 +2862,21 @@ async fn run_config_edit() -> Result<()> {
     let mut cfg = Config::load(None);
 
     println!("=== Configuration Editor ===");
-    println!("Current Settings:");
+    println!();
+    println!("  Downloads");
     println!(
-        "  download_dir:              {}",
+        "    Preferred Download Location: {}",
         cfg.download_dir
             .as_deref()
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "default".to_string())
-    );
-    println!("  prompt_location:           {}", cfg.prompt_location);
-    println!(
-        "  update_check_interval_days: {}",
-        match cfg.update_check_interval_days {
-            Some(0) => "always".to_string(),
-            Some(d) => format!("every {d} days"),
-            None => "disabled".to_string(),
-        }
-    );
-    let end_game_str = cfg
-        .end_game
-        .map(|v| if v { "enabled" } else { "disabled" })
-        .unwrap_or("default (enabled)");
-    println!("  end_game:                 {end_game_str}");
-    let throttle_str = cfg
-        .throttle_reprobe
-        .map(|v| if v { "enabled" } else { "disabled" })
-        .unwrap_or("default (enabled)");
-    println!("  throttle_reprobe:         {throttle_str}");
-    println!("  auto.max_connections: {}", cfg.auto.max_connections);
-    println!(
-        "  auto.single_connection_below_mib: {}",
-        cfg.auto.single_connection_below_mib
+            .unwrap_or_else(|| "system default".to_string())
     );
     println!(
-        "  auto.discard_probe_when_rate_limited: {}",
-        cfg.auto.discard_probe_when_rate_limited
+        "    Ask Before Every Download: {}",
+        if cfg.prompt_location { "yes" } else { "no" }
     );
-    println!("  retry_after_max_seconds: {}", cfg.retry_after_max_seconds);
     println!(
-        "  max_concurrent_downloads: {}",
+        "    Max Concurrent Downloads: {}",
         cfg.max_concurrent_downloads
             .map(|v| if v == 0 {
                 "unlimited".to_string()
@@ -2909,6 +2885,51 @@ async fn run_config_edit() -> Result<()> {
             })
             .unwrap_or_else(|| "3 (default)".to_string())
     );
+    println!();
+    println!("  Updates");
+    println!(
+        "    Check For New Version: {}",
+        match cfg.update_check_interval_days {
+            Some(0) => "on every run".to_string(),
+            Some(d) => format!("every {d} day(s)"),
+            None => "off".to_string(),
+        }
+    );
+    println!();
+    println!("  Engine");
+    let end_game_str = cfg
+        .end_game
+        .map(|v| if v { "enabled" } else { "disabled" })
+        .unwrap_or("default (enabled)");
+    println!("    End-Game Mode:                 {end_game_str}");
+    let throttle_str = cfg
+        .throttle_reprobe
+        .map(|v| if v { "enabled" } else { "disabled" })
+        .unwrap_or("default (enabled)");
+    println!("    Throttle Re-Probe:             {throttle_str}");
+    println!(
+        "    Longest Retry-After Wait:      {}s",
+        cfg.retry_after_max_seconds
+    );
+    println!();
+    println!("  Automatic Connections (used when -N is not given)");
+    println!(
+        "    Max Parallel Connections:      {}",
+        cfg.auto.max_connections
+    );
+    println!(
+        "    Single-stream Below:           {} MiB",
+        cfg.auto.single_connection_below_mib
+    );
+    println!(
+        "    Ignore Probe Speed Under Rate Limit: {}",
+        if cfg.auto.discard_probe_when_rate_limited {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    println!();
 
     use dialoguer::{theme::ColorfulTheme, Input, Select};
 
