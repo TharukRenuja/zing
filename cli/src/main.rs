@@ -2863,7 +2863,7 @@ async fn run_config_edit() -> Result<()> {
 
     println!("=== Configuration Editor ===");
     println!();
-    println!("  Downloads");
+    println!("  \x1b[1mDownloads\x1b[0m");
     println!(
         "    Preferred Download Location: {}",
         cfg.download_dir
@@ -2886,7 +2886,7 @@ async fn run_config_edit() -> Result<()> {
             .unwrap_or_else(|| "3 (default)".to_string())
     );
     println!();
-    println!("  Updates");
+    println!("  \x1b[1mUpdates\x1b[0m");
     println!(
         "    Check For New Version: {}",
         match cfg.update_check_interval_days {
@@ -2896,7 +2896,7 @@ async fn run_config_edit() -> Result<()> {
         }
     );
     println!();
-    println!("  Engine");
+    println!("  \x1b[1mEngine\x1b[0m");
     let end_game_str = cfg
         .end_game
         .map(|v| if v { "enabled" } else { "disabled" })
@@ -2912,7 +2912,7 @@ async fn run_config_edit() -> Result<()> {
         cfg.retry_after_max_seconds
     );
     println!();
-    println!("  Automatic Connections (used when -N is not given)");
+    println!("  \x1b[1mAutomatic Connections (used when -N is not given)\x1b[0m");
     println!(
         "    Max Parallel Connections:      {}",
         cfg.auto.max_connections
@@ -3014,6 +3014,47 @@ async fn run_config_edit() -> Result<()> {
         .allow_empty(false)
         .interact_text()?;
     cfg.max_concurrent_downloads = Some(mc_input.parse::<usize>().unwrap_or(0));
+
+    let max_conn_input: String = Input::with_theme(&ColorfulTheme::default())
+        .with_prompt("Max parallel connections when auto (default: 8)")
+        .with_initial_text(cfg.auto.max_connections.to_string())
+        .allow_empty(false)
+        .interact_text()?;
+    if let Ok(n) = max_conn_input.parse::<usize>() {
+        cfg.auto.max_connections = n.max(1);
+    }
+
+    let threshold_input: String = Input::with_theme(&ColorfulTheme::default())
+        .with_prompt("Use a single connection below this size in MiB (default: 200)")
+        .with_initial_text(cfg.auto.single_connection_below_mib.to_string())
+        .allow_empty(false)
+        .interact_text()?;
+    if let Ok(n) = threshold_input.parse::<u64>() {
+        cfg.auto.single_connection_below_mib = n;
+    }
+
+    let discard_idx = Select::with_theme(&ColorfulTheme::default())
+        .with_prompt("Ignore the probe's speed estimate whenever a rate limit is on?")
+        .default(if cfg.auto.discard_probe_when_rate_limited {
+            0
+        } else {
+            1
+        })
+        .items(&[
+            "Yes (recommended)",
+            "No — trust the probe even under a rate limit",
+        ])
+        .interact()?;
+    cfg.auto.discard_probe_when_rate_limited = discard_idx == 0;
+
+    let retry_after_input: String = Input::with_theme(&ColorfulTheme::default())
+        .with_prompt("Longest server Retry-After wait to honour, in seconds (default: 300)")
+        .with_initial_text(cfg.retry_after_max_seconds.to_string())
+        .allow_empty(false)
+        .interact_text()?;
+    if let Ok(n) = retry_after_input.parse::<u64>() {
+        cfg.retry_after_max_seconds = n;
+    }
 
     if let Err(e) = cfg.save() {
         eprintln!("Failed to save config: {e}");
