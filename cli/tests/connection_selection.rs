@@ -124,8 +124,7 @@ fn serve_rangeable(counters: Arc<Counters>) -> u16 {
 
 fn zing(args: &[&str], config_dir: &std::path::Path) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_zing"))
-        .env("XDG_CONFIG_HOME", config_dir)
-        .env("APPDATA", config_dir)
+        .env("ZING_CONFIG_DIR", config_dir.join("zing"))
         .env("RUST_LOG", "zing_core=debug")
         // End-game recovery can issue extra block requests on existing workers.
         // Count the initial split independently of that recovery policy.
@@ -147,13 +146,7 @@ fn ranged_requests_for(extra: &[&str]) -> (usize, i32, String) {
     ranged_requests_with_config(extra, serde_json::json!({}))
 }
 
-fn ranged_requests_with_config(
-    extra: &[&str],
-    mut config: serde_json::Value,
-) -> (usize, i32, String) {
-    // End-game recovery can issue extra block requests on existing workers.
-    // Count the initial split here, independently of that recovery policy.
-    config["end_game"] = serde_json::json!(false);
+fn ranged_requests_with_config(extra: &[&str], config: serde_json::Value) -> (usize, i32, String) {
     let counters = Counters::new();
     let port = serve_rangeable(Arc::clone(&counters));
     let dir = tempfile::tempdir().expect("tempdir");
@@ -226,8 +219,6 @@ fn a_higher_explicit_count_produces_more_ranges() {
     );
 }
 
-// macOS resolves Application Support independently of XDG_CONFIG_HOME/APPDATA.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn configured_small_file_threshold_is_measured_in_mib() {
     let (ranged, code, stderr) = ranged_requests_with_config(

@@ -47,6 +47,9 @@ pub fn schedule_path() -> std::path::PathBuf {
 }
 
 fn config_dir() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("ZING_CONFIG_DIR").filter(|path| !path.is_empty()) {
+        return std::path::PathBuf::from(path);
+    }
     dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("zing")

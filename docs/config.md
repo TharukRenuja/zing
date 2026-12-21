@@ -16,6 +16,12 @@ keywords: zing, config, configuration, settings, config.json, download_dir, max_
 | macOS | `~/Library/Application Support/zing/config.json` |
 | Windows | `%APPDATA%\zing\config.json` |
 
+Set `ZING_CONFIG_DIR` to use a different configuration directory on any platform.
+Zing reads `config.json` directly from that directory; `schedule.json`,
+`session.json`, and the update-check cache also use it. An empty value uses the
+platform default. Set the variable for both the CLI and daemon when they should
+share the same configuration.
+
 ## Config keys
 
 | Key | Type | Default | Description |
