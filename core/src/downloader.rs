@@ -251,19 +251,22 @@ impl DownloadTask {
     }
 
     /// Override the automatic-mode policy. `None` means "use the compiled-in
-    /// defaults", so calling with `None` for any field is a no-op.
+    /// defaults". The small-file threshold is expressed in MiB.
     pub fn set_auto_tuning(
         &self,
         max_auto_connections: Option<usize>,
-        small_file_threshold: Option<u64>,
+        small_file_threshold_mib: Option<u64>,
         discard_probe_bw_when_limited: Option<bool>,
     ) {
         self.state
             .auto_max_connections
             .store(max_auto_connections.unwrap_or(0), Ordering::Relaxed);
-        self.state
-            .auto_small_threshold
-            .store(small_file_threshold.unwrap_or(0), Ordering::Relaxed);
+        self.state.auto_small_threshold.store(
+            small_file_threshold_mib
+                .unwrap_or(0)
+                .saturating_mul(1024 * 1024),
+            Ordering::Relaxed,
+        );
         self.state.discard_probe_bw_when_limited.store(
             discard_probe_bw_when_limited.unwrap_or(true),
             Ordering::Relaxed,
@@ -907,12 +910,6 @@ impl DownloadTask {
         };
         let is_small_file = total_size < auto_threshold;
 
-        // Spawn connection 0 (always)
-        let state = Arc::clone(&self.state);
-        conn_tasks.lock().unwrap().push(tokio::spawn(async move {
-            run_connection(state, 0).await;
-        }));
-
         // An explicit --connections is a decision the user has already made, so
         // it is applied at once: no measurement window, and no letting a
         // measured rate talk the count back down. The 200 MiB threshold exists
@@ -921,6 +918,7 @@ impl DownloadTask {
         // connection while --help promised "max parallel connections".
         let explicit_connections = self.state.segment_mgr.lock().await.max_connections;
 
+        let mut initial_connections = vec![0];
         if let Some(target) = explicit_connections {
             if target > 1 {
                 // Per-chunk floor for this split. MIN_SEGMENT_BYTES is 4 MiB,
@@ -940,22 +938,27 @@ impl DownloadTask {
                         std::cmp::max(constants::MIN_SEGMENT_BYTES, total_size / target as u64);
                     ids
                 };
-                for new_id in new_ids {
-                    let state = Arc::clone(&self.state);
-                    conn_tasks.lock().unwrap().push(tokio::spawn(async move {
-                        run_connection(state, new_id).await;
-                    }));
-                }
+                initial_connections.extend(new_ids);
             } else {
                 tracing::debug!("Explicit --connections=1: single connection");
             }
-        } else if is_small_file {
+        }
+
+        // Fix the explicit ranges before any worker can send its request.
+        for conn_id in initial_connections {
+            let state = Arc::clone(&self.state);
+            conn_tasks.lock().unwrap().push(tokio::spawn(async move {
+                run_connection(state, conn_id).await;
+            }));
+        }
+
+        if explicit_connections.is_none() && is_small_file {
             tracing::debug!(
                 "Small file ({} bytes < {} threshold): 1 connection, no measurement",
                 total_size,
                 auto_threshold,
             );
-        } else {
+        } else if explicit_connections.is_none() {
             // Large file: measure real speed of connection 0, then decide optimal count
             self.emit_phase(TaskPhase::Measuring);
             tokio::time::sleep(std::time::Duration::from_secs(
@@ -1028,6 +1031,7 @@ impl DownloadTask {
         let control_path_mon = control_path.clone();
         // Periodic save task
         let save_interval = self.state.save_interval_secs;
+        let (stop_save_tx, mut stop_save_rx) = tokio::sync::oneshot::channel::<()>();
         let periodic_save = {
             let state = Arc::clone(&self.state);
             let cp = control_path.clone();
@@ -1036,7 +1040,11 @@ impl DownloadTask {
                     tokio::time::interval(std::time::Duration::from_secs(save_interval));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    interval.tick().await;
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop_save_rx => return,
+                        _ = interval.tick() => {}
+                    }
                     if state.done.load(Ordering::Acquire) {
                         return;
                     }
@@ -1297,6 +1305,12 @@ impl DownloadTask {
             h.await.ok();
         }
 
+        // A filesystem operation already submitted by tokio::fs can finish
+        // after its task is aborted. Let the saver finish its current write
+        // and exit before deleting the completed download's control file.
+        let _ = stop_save_tx.send(());
+        let _ = periodic_save.await;
+
         if let Ok(guard) = self.state.file.lock() {
             if let Some(ref f) = *guard {
                 let _ = f.sync_all();
@@ -1326,7 +1340,6 @@ impl DownloadTask {
                 duration: self.state.start_time.lock().await.elapsed(),
                 filename: self.state.filename.lock().await.clone(),
             });
-            periodic_save.abort();
             let _ = tokio::fs::remove_file(&control_path).await;
             self.state.save_cookies().await;
         } else {

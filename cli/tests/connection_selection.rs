@@ -122,9 +122,14 @@ fn serve_rangeable(counters: Arc<Counters>) -> u16 {
     port
 }
 
-fn zing(args: &[&str]) -> (i32, String) {
+fn zing(args: &[&str], config_dir: &std::path::Path) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_zing"))
-        .args(["--standalone"])
+        .env("XDG_CONFIG_HOME", config_dir)
+        .env("APPDATA", config_dir)
+        .env("RUST_LOG", "zing_core=debug")
+        // End-game recovery can issue extra block requests on existing workers.
+        // Count the initial split independently of that recovery policy.
+        .args(["--standalone", "--no-end-game"])
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -138,10 +143,24 @@ fn zing(args: &[&str]) -> (i32, String) {
 }
 
 /// Run one download and report how many of the server's requests were ranged.
-fn ranged_requests_for(extra: &[&str]) -> (usize, i32) {
+fn ranged_requests_for(extra: &[&str]) -> (usize, i32, String) {
+    ranged_requests_with_config(extra, serde_json::json!({}))
+}
+
+fn ranged_requests_with_config(
+    extra: &[&str],
+    mut config: serde_json::Value,
+) -> (usize, i32, String) {
+    // End-game recovery can issue extra block requests on existing workers.
+    // Count the initial split here, independently of that recovery policy.
+    config["end_game"] = serde_json::json!(false);
     let counters = Counters::new();
     let port = serve_rangeable(Arc::clone(&counters));
     let dir = tempfile::tempdir().expect("tempdir");
+    let config_dir = tempfile::tempdir().expect("config tempdir");
+    let config_path = config_dir.path().join("zing").join("config.json");
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let mut args: Vec<String> = vec![
         "-q".into(),
         "-W".into(),
@@ -151,22 +170,22 @@ fn ranged_requests_for(extra: &[&str]) -> (usize, i32) {
     args.push(format!("http://127.0.0.1:{port}/payload"));
 
     let borrowed: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let (code, stderr) = zing(&borrowed);
+    let (code, stderr) = zing(&borrowed, config_dir.path());
     counters.stop.store(true, Ordering::Relaxed);
 
     let downloaded = dir.path().join("payload");
     let ok = std::fs::read(&downloaded)
-        .map(|b| b.len() == BODY_LEN)
+        .map(|b| b == vec![0x5A; BODY_LEN])
         .unwrap_or(false);
     assert!(ok, "download should complete with the right size: {stderr}");
-    (counters.ranged.load(Ordering::Relaxed), code)
+    (counters.ranged.load(Ordering::Relaxed), code, stderr)
 }
 
 #[test]
 fn an_explicit_connection_count_splits_a_small_file() {
     // This is the regression: below the 200 MiB threshold this used to report
     // one connection no matter what -N said.
-    let (ranged, code) = ranged_requests_for(&["-N", "4"]);
+    let (ranged, code, _) = ranged_requests_for(&["-N", "4"]);
     assert_eq!(code, 0);
     assert_eq!(
         ranged, 4,
@@ -178,7 +197,11 @@ fn an_explicit_connection_count_splits_a_small_file() {
 fn automatic_mode_still_uses_one_connection_below_the_threshold() {
     // The threshold must survive the fix: it exists so *automatic* selection
     // does not guess wrong on a small file.
-    let (ranged, code) = ranged_requests_for(&[]);
+    let (ranged, code, stderr) = ranged_requests_for(&[]);
+    assert!(
+        stderr.contains("4194304 bytes < 209715200 threshold"),
+        "{stderr}"
+    );
     assert_eq!(code, 0);
     assert_eq!(
         ranged, 1,
@@ -188,17 +211,33 @@ fn automatic_mode_still_uses_one_connection_below_the_threshold() {
 
 #[test]
 fn an_explicit_count_of_one_stays_single_stream() {
-    let (ranged, code) = ranged_requests_for(&["-N", "1"]);
+    let (ranged, code, _) = ranged_requests_for(&["-N", "1"]);
     assert_eq!(code, 0);
     assert_eq!(ranged, 1, "-N 1 should stream, got {ranged}");
 }
 
 #[test]
 fn a_higher_explicit_count_produces_more_ranges() {
-    let (ranged, code) = ranged_requests_for(&["-N", "8"]);
+    let (ranged, code, _) = ranged_requests_for(&["-N", "8"]);
     assert_eq!(code, 0);
     assert_eq!(
         ranged, 8,
         "-N 8 should issue eight ranged requests, got {ranged}"
+    );
+}
+
+// macOS resolves Application Support independently of XDG_CONFIG_HOME/APPDATA.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn configured_small_file_threshold_is_measured_in_mib() {
+    let (ranged, code, stderr) = ranged_requests_with_config(
+        &[],
+        serde_json::json!({"auto": {"single_connection_below_mib": 64}}),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(ranged, 1);
+    assert!(
+        stderr.contains("4194304 bytes < 67108864 threshold"),
+        "{stderr}"
     );
 }

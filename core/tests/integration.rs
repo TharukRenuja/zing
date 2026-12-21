@@ -775,3 +775,37 @@ async fn test_shutdown_interrupts_in_flight_range() {
         "shutdown did not interrupt the in-flight range (Ctrl+C would hang)"
     );
 }
+
+/// Completing several small downloads must drain asynchronous control-file
+/// writes before removing the resume state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_completed_downloads_remove_control_files() {
+    let payload = test_payload(128 * 1024);
+    let server = TestServer::new(payload.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let downloads = (0..24).map(|id| {
+        let output = dir.path().join(format!("completed-{id}.bin"));
+        let url = server.url();
+        let payload = &payload;
+        async move {
+            let task = task_with_spec(
+                &url,
+                output.to_str().unwrap(),
+                EventBus::new(),
+                RequestSpec::get(),
+                vec![],
+            );
+            let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+            task.run_with_shutdown(shutdown_rx).await.unwrap();
+            assert_eq!(tokio::fs::read(&output).await.unwrap(), *payload);
+            let control = ControlFile::control_path(&output);
+            assert!(
+                !control.exists(),
+                "resume state remained: {}",
+                control.display()
+            );
+            assert!(!control.with_extension("zing.tmp").exists());
+        }
+    });
+    futures::future::join_all(downloads).await;
+}

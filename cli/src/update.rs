@@ -184,7 +184,9 @@ pub async fn run_update() -> Result<()> {
                 bail!("{zing_bin} not found in ZIP");
             }
         }
-        _ => bail!("Unsupported archive format: {ext}"),
+        _ => {
+            bail!("Unsupported archive format: {ext}");
+        }
     };
 
     println!("  Installing...");

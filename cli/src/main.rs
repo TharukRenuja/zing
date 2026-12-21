@@ -7,6 +7,7 @@ mod daemon_client;
 mod extension;
 mod native_host;
 mod progress;
+#[cfg(feature = "tui")]
 mod remote_task;
 mod update;
 
@@ -1171,6 +1172,27 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 let _ = (
                     urls,
                     connections,
+                    dir,
+                    output,
+                    max_download_rate,
+                    max_filesize,
+                    insecure,
+                    proxy,
+                    mirror,
+                    user_agent,
+                    header,
+                    user,
+                    digest,
+                    retry,
+                    retry_wait,
+                    connect_timeout,
+                    max_time,
+                    end_game,
+                    no_end_game,
+                    throttle_reprobe,
+                    no_throttle_reprobe,
+                    load_cookies,
+                    save_cookies,
                     standalone,
                     max_concurrent,
                     content_disposition,
