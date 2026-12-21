@@ -12,7 +12,10 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 
 fn zing(args: &[&str]) -> (i32, String) {
+    let config_dir = tempfile::tempdir().expect("config directory");
     let out = Command::new(env!("CARGO_BIN_EXE_zing"))
+        .env("ZING_CONFIG_DIR", config_dir.path())
+        .env("RUST_LOG", "warn")
         .args(["--standalone"])
         .args(args)
         .stdin(Stdio::null())
@@ -24,6 +27,11 @@ fn zing(args: &[&str]) -> (i32, String) {
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// Quote a redirect destination for the POSIX shell used by completion hooks.
+fn shell_path(path: &std::path::Path) -> String {
+    zing_core::util::shell_quote(&path.to_string_lossy().replace('\\', "/"))
 }
 
 /// Serve a body whose `Content-Disposition` filename is `name`, so the test can
@@ -120,18 +128,23 @@ fn a_hostile_filename_cannot_run_a_command_through_a_hook() {
     let _ = std::fs::remove_file(probe);
 
     let port = serve_named(BODY, HOSTILE);
+    let hook_output = dir.path().join("hook-ran");
+    let hook = format!("printf '%s' {{}} > {}", shell_path(&hook_output));
     let (code, stderr) = zing(&[
         "-q",
         "-W",
         dir.path().to_str().unwrap(),
         "--on-download-complete",
-        "true {}",
+        &hook,
         &format!("http://127.0.0.1:{port}/payload"),
     ]);
     assert_eq!(code, 0, "the download itself should succeed: {stderr}");
 
-    // Give the hook a moment to run; it is spawned, not awaited by the test.
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    // The hook is awaited by zing. Check that it actually ran, so a missing
+    // shell cannot make the injection test pass without exercising the hook.
+    let recorded = std::fs::read_to_string(&hook_output)
+        .unwrap_or_else(|e| panic!("hook did not run: {e}; stderr: {stderr}"));
+    assert!(recorded.ends_with(HOSTILE), "{recorded:?}");
     let injected = probe.exists();
     let _ = std::fs::remove_file(probe);
     assert!(
@@ -145,19 +158,24 @@ fn the_hook_still_receives_the_path_as_an_argument() {
     // The fix must not quietly break the feature: a normal filename still
     // arrives, and ZING_DOWNLOAD_PATH is there for hooks that avoid `{}`.
     let port = serve_named(BODY, "normal-name.bin");
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::Builder::new()
+        .prefix("zing hook test ")
+        .tempdir()
+        .expect("tempdir");
     let marker = dir.path().join("hook-ran");
+    let shell_marker = shell_path(&marker);
     let (code, stderr) = zing(&[
         "-q",
         "-W",
         dir.path().to_str().unwrap(),
         "--on-download-complete",
-        &format!("printf %s \"$ZING_DOWNLOAD_PATH\" > {}", marker.display()),
+        &format!("printf %s \"$ZING_DOWNLOAD_PATH\" > {shell_marker}"),
         &format!("http://127.0.0.1:{port}/payload"),
     ]);
     assert_eq!(code, 0, "stderr: {stderr}");
-    let recorded = std::fs::read_to_string(&marker)
-        .unwrap_or_else(|e| panic!("hook should have run and written the path: {e}"));
+    let recorded = std::fs::read_to_string(&marker).unwrap_or_else(|e| {
+        panic!("hook should have run and written the path: {e}; stderr: {stderr}")
+    });
     assert!(
         recorded.trim_end().ends_with("normal-name.bin"),
         "ZING_DOWNLOAD_PATH should hold the filename, got {recorded:?}"

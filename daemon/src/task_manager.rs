@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, Mutex, Semaphore};
 use zing_core::downloader::{ConflictPolicy, DownloadTask};
 use zing_core::engine::event::{EngineEvent, EventBus, TaskId};
@@ -358,19 +359,30 @@ impl TaskManager {
             })
             .collect();
         if let Ok(json) = serde_json::to_string_pretty(&entries) {
-            let _ = tokio::fs::write(&self.session_path, json).await;
-            // The session records request headers, proxy URLs, hook strings and
-            // cookie paths, so it can hold bearer tokens and passwords. Write
-            // it as the write already happened, because widening the mode
-            // afterwards would leave a window where it is readable by the group
-            // or others. This is what the auth-token file already does.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &self.session_path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
+            let result = async {
+                if let Some(parent) = self.session_path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                // Sessions can contain bearer tokens and proxy passwords.
+                // Create new files privately and tighten existing files before
+                // writing any session contents.
+                let mut options = tokio::fs::OpenOptions::new();
+                options.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                options.mode(0o600);
+                let mut file = options.open(&self.session_path).await?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .await?;
+                }
+                file.write_all(json.as_bytes()).await?;
+                file.flush().await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::error!(path = %self.session_path.display(), %error, "Failed to save session");
             }
         }
     }
@@ -1561,20 +1573,27 @@ mod tests {
         assert_eq!(t2.status, TaskStatus::Pending);
     }
 
-    /// A session file can hold bearer tokens, proxy passwords and cookie paths,
-    /// so it must not be readable by anyone but its owner.
+    /// Sessions must be saved on a fresh installation, with private permissions
+    /// on Unix because they can contain bearer tokens and proxy passwords.
     #[tokio::test]
     async fn test_session_file_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = TaskManager::new();
+        mgr.session_path = dir.path().join("new-config-dir").join("session.json");
+        mgr.save_session().await;
+
+        let content = tokio::fs::read_to_string(&mgr.session_path)
+            .await
+            .expect("session file should exist even when its directory is new");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&content).unwrap(),
+            serde_json::json!([])
+        );
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-
-            let mgr = TaskManager::new();
-            mgr.save_session().await;
-
-            let meta = tokio::fs::metadata(&mgr.session_path)
-                .await
-                .expect("session file should exist");
+            let meta = tokio::fs::metadata(&mgr.session_path).await.unwrap();
             let mode = meta.permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "session.json must be 0600, found {:o}", mode);
         }
