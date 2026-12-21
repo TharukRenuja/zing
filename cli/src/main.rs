@@ -3531,13 +3531,28 @@ mod curl_compat_tests {
         build_request_spec(&args).expect("spec should build")
     }
 
+    fn upload_spec(extra: &[&str]) -> RequestSpec {
+        let dir = tempfile::tempdir().expect("upload fixture directory");
+        let path = dir.path().join("upload fixture.txt");
+        let contents = b"portable upload fixture\n";
+        std::fs::write(&path, contents).expect("write upload fixture");
+        let mut flags = vec!["-T", path.to_str().expect("UTF-8 fixture path")];
+        flags.extend_from_slice(extra);
+        let request = spec(&flags);
+        assert_eq!(
+            request.body.as_ref().expect("upload body").bytes(),
+            contents
+        );
+        request
+    }
+
     /// curl infers the method from what you send; zing must do the same.
     #[test]
     fn method_inference_matches_curl() {
         assert_eq!(spec(&[]).method.as_str(), "GET");
         assert_eq!(spec(&["-d", "x=1"]).method.as_str(), "POST");
         assert_eq!(spec(&["--data", "x=1"]).method.as_str(), "POST");
-        assert_eq!(spec(&["-T", "/etc/hostname"]).method.as_str(), "PUT");
+        assert_eq!(upload_spec(&[]).method.as_str(), "PUT");
         assert_eq!(spec(&["-I"]).method.as_str(), "HEAD");
         assert_eq!(spec(&["-G", "-d", "x=1"]).method.as_str(), "GET");
     }
@@ -3546,10 +3561,7 @@ mod curl_compat_tests {
     #[test]
     fn explicit_method_overrides_inference() {
         assert_eq!(spec(&["-d", "x=1", "-X", "PUT"]).method.as_str(), "PUT");
-        assert_eq!(
-            spec(&["-T", "/etc/hostname", "-X", "POST"]).method.as_str(),
-            "POST"
-        );
+        assert_eq!(upload_spec(&["-X", "POST"]).method.as_str(), "POST");
     }
 
     /// `-i` must reach core, or `curl -i` does nothing and the user finds out
@@ -3643,7 +3655,7 @@ b"
             Some("application/x-www-form-urlencoded")
         );
         // curl sends no Content-Type for -T, so neither do we.
-        let s = spec(&["-T", "/etc/hostname"]);
+        let s = upload_spec(&[]);
         assert_eq!(s.content_type, None);
         // explicit wins
         let s = spec(&["-d", "x=1", "--content-type", "application/json"]);
@@ -3678,7 +3690,7 @@ b"
         for v in [
             vec!["-G"],
             vec!["-I", "-X", "POST"],
-            vec!["-d", "a", "-T", "/etc/hostname"],
+            vec!["-d", "a", "-T", "upload.bin"],
         ] {
             let args = Args::parse_from(argv(&v));
             assert!(
@@ -3873,7 +3885,7 @@ mod output_target_tests {
             vec!["-X", "POST"],
             vec!["-X", "DELETE"],
             vec!["-d", "x=1"],
-            vec!["-T", "/etc/hostname"],
+            vec!["-T", "upload.bin"],
             vec!["-G", "-d", "q=1"],
             vec!["-I"],
         ] {
