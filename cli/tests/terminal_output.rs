@@ -259,6 +259,17 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
         terminal.write_line("PROMPT").unwrap();
         let screen = terminal.contents();
         assert!(screen.contains("COMMAND"), "width {width}:\n{screen}");
+        let rows: Vec<_> = screen.lines().collect();
+        let first_result = rows
+            .iter()
+            .position(|row| {
+                row.contains("Paused") || row.contains("Not started") || row.contains("Complete")
+            })
+            .unwrap();
+        assert!(
+            first_result > 0 && rows[first_result - 1].trim().is_empty(),
+            "results need a blank separator:\n{screen}"
+        );
         assert_eq!(
             screen.matches("Paused").count(),
             if queued {
@@ -271,6 +282,11 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
             "width {width}:\n{screen}"
         );
         assert!(!screen.contains("[="), "width {width}:\n{screen}");
+        assert_eq!(
+            screen.matches("Not started").count(),
+            if queued { 2 } else { 0 },
+            "{screen}"
+        );
         assert!(
             screen.lines().last().unwrap().ends_with("PROMPT"),
             "{screen}"
@@ -293,6 +309,10 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
         for file in [if mixed { "fast" } else { "one" }, "two", "three"] {
             let path = root.path().join(format!("long-文件-©-{file}.bin"));
             if queued && !path.exists() {
+                assert!(
+                    screen.contains(&format!("Not started {file} — cancelled while queued")),
+                    "{screen}"
+                );
                 continue;
             }
             if file == "fast" {

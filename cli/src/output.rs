@@ -128,6 +128,14 @@ pub fn failure(message: &str) -> String {
     format!("{} {message}", paint("✗ Failed", Role::Error))
 }
 
+pub fn not_started(filename: &str) -> String {
+    format!(
+        "{} {} — cancelled while queued",
+        paint("○ Not started", Role::Warning),
+        paint(crate::progress::base_name(filename), Role::Bold),
+    )
+}
+
 /// Console logs use the same severity colors as download outcomes. File logs
 /// keep the subscriber's detailed format instead.
 pub struct HumanLogs;

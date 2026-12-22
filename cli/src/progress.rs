@@ -446,7 +446,9 @@ impl BarDisplay {
             if self.mp.is_hidden() {
                 eprintln!("{line}");
             } else {
-                let _ = self.mp.println(line);
+                // Give the blank separator a visual cell so it remains a
+                // full row when indicatif accounts for wrapped output.
+                let _ = self.mp.println(if line.is_empty() { " " } else { line });
             }
         }
     }

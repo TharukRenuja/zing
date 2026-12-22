@@ -2067,21 +2067,28 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
         } else {
             cfg.throttle_reprobe.unwrap_or(true)
         };
+        let task_id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
         join_set.spawn(async move {
+            let not_started = || {
+                Some(TaskOutcome::NotStarted {
+                    id: task_id,
+                    filename: filename.clone(),
+                })
+            };
             if quit_requested.load(Ordering::Acquire) {
-                return Ok(None);
+                return Ok(not_started());
             }
             let _permit = if let Some(ref s) = sem {
                 Some(tokio::select! {
                     biased;
-                    _ = task_shutdown.recv() => return Ok(None),
+                    _ = task_shutdown.recv() => return Ok(not_started()),
                     permit = s.acquire() => permit.expect("semaphore"),
                 })
             } else {
                 None
             };
             if quit_requested.load(Ordering::Acquire) {
-                return Ok(None);
+                return Ok(not_started());
             }
 
             tokio::fs::create_dir_all(&download_dir)
@@ -2093,7 +2100,6 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                     )
                 })?;
 
-            let task_id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
             let started_at = std::time::Instant::now();
 
             bus.emit(EngineEvent::TaskCreated {
@@ -2296,6 +2302,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
 
     // Hand the outcome lines to the display before closing the bus, so they are
     // printed while it still owns the terminal.
+    let mut separated = false;
     for outcome in &outcomes {
         // None means the task has nothing to report, which is the normal case
         // for a request with no --write-out.
@@ -2306,6 +2313,9 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 Some((s.id, lines))
             }
             TaskOutcome::Cancelled { id, msg } => Some((*id, vec![msg.clone()])),
+            TaskOutcome::NotStarted { id, filename } => {
+                Some((*id, vec![output::not_started(filename)]))
+            }
             TaskOutcome::Failed(msg) => Some((0, vec![output::failure(msg)])),
             TaskOutcome::Request { id, line } => line.clone().map(|l| (*id, vec![l])),
             TaskOutcome::Paused {
@@ -2316,6 +2326,10 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             } => Some((*id, vec![paused_line(filename, *bytes, *total)])),
         };
         if let Some((id, lines)) = printed {
+            if !separated {
+                let _ = final_tx.send((0, vec![String::new(), String::new()]));
+                separated = true;
+            }
             let _ = final_tx.send((id, lines));
         }
     }
@@ -3344,6 +3358,10 @@ fn paused_line(filename: &str, bytes: u64, total: Option<u64>) -> String {
 
 /// How a task ended, reported once the progress display is done.
 enum TaskOutcome {
+    NotStarted {
+        id: u64,
+        filename: String,
+    },
     Completed(Summary),
     /// The user declined a filename conflict; carries the line to print.
     Cancelled {
@@ -3398,6 +3416,7 @@ async fn progress_bar_listener(
     use tokio::sync::broadcast::error::RecvError;
 
     let mut display = BarDisplay::new();
+    let mut finalizing = false;
     loop {
         // A final line is ordered ahead of further events so a transfer's
         // closing line cannot be overtaken by another task's progress frame.
@@ -3406,6 +3425,10 @@ async fn progress_bar_listener(
             line = finals.recv() => {
                 match line {
                     Some((id, lines)) => {
+                        if !finalizing {
+                            display.finish_all();
+                            finalizing = true;
+                        }
                         display.print_final(id, &lines);
                         continue;
                     }
@@ -3416,6 +3439,9 @@ async fn progress_bar_listener(
             }
             event = rx.recv() => event,
         };
+        if finalizing && event.is_ok() {
+            continue;
+        }
         match event {
             Ok(EngineEvent::TaskCreated { id, url }) => {
                 display.on_created(id, &filename::from_url(&url));
