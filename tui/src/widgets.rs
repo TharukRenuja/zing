@@ -1,7 +1,9 @@
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Gauge, Padding, Paragraph, Row, Table};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, Clear, Gauge, Padding, Paragraph, Row, Table, Wrap,
+};
 use ratatui::Frame;
 use zing_core::human::{human_bytes, human_speed};
 
@@ -10,6 +12,7 @@ use crate::layout;
 use crate::task::TaskUiStatus;
 
 mod activity;
+mod selected;
 
 #[derive(Default)]
 pub(crate) struct RenderState {
@@ -54,8 +57,30 @@ pub(crate) fn render_unified(
         .min(count.saturating_sub(rects.connections.height.saturating_sub(3) as usize));
     render_title(frame, rects.title, entries);
     if let Some(entry) = entry {
-        render_header(frame, rects.header, entry);
-        render_connections(frame, rects.connections, entry, connection_scroll);
+        if view.layout == layout::Preference::Inspector && area.width >= 100 {
+            let outer = rects.header.union(rects.connections);
+            frame.render_widget(
+                panel("Selected download").border_style(Style::default().fg(Color::Cyan)),
+                outer,
+            );
+            let details = Rect {
+                x: outer.x + 2,
+                y: outer.y + 1,
+                width: outer.width.saturating_sub(4),
+                height: rects.header.height.saturating_sub(1),
+            };
+            selected::render_detail_header(frame, details, entry, view.layout, false);
+            let connections = Rect {
+                x: outer.x + 2,
+                width: outer.width.saturating_sub(4),
+                height: rects.connections.height.saturating_sub(1),
+                ..rects.connections
+            };
+            render_connections(frame, connections, entry, connection_scroll, false);
+        } else {
+            selected::render_header(frame, rects.header, entry, view.layout);
+            render_connections(frame, rects.connections, entry, connection_scroll, true);
+        }
     } else {
         frame.render_widget(
             Paragraph::new("No downloads. Press a to add a URL."),
@@ -202,7 +227,7 @@ fn render_title(frame: &mut Frame, area: Rect, entries: &[Entry]) {
             (active, "active"),
             (paused, "paused"),
             (queued, "queued"),
-            (complete, "complete"),
+            (complete, "finished"),
             (failed, "failed"),
             (stopped, "stopped"),
         ] {
@@ -221,162 +246,45 @@ fn render_title(frame: &mut Frame, area: Rect, entries: &[Entry]) {
     frame.render_widget(Line::from(label).right_aligned(), counts);
 }
 
-fn render_header(frame: &mut Frame, area: Rect, entry: &Entry) {
-    let block = panel("Selected download")
-        .padding(Padding::horizontal(1))
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let area = inner;
-    let Some(snap) = &entry.snapshot else {
-        frame.render_widget(Paragraph::new("Waiting for task information…"), area);
-        return;
-    };
-    let narrow = area.width < 44;
-    let [heading, progress, metrics, technical] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(if narrow { 2 } else { 1 }),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-    let (label, color) = status(entry.ui_status());
-    let [filename, state] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(10)]).areas(heading);
-    frame.render_widget(
-        Line::from(Span::styled(
-            filename_label(entry.label(), filename.width as usize),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        filename,
-    );
-    frame.render_widget(
-        Line::from(Span::styled(label, Style::default().fg(color))).right_aligned(),
-        state,
-    );
-    let percentage = entry.progress();
-    let [bar, percent] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(8)]).areas(progress);
-    let gauge = Gauge::default()
-        .ratio(percentage.unwrap_or(0.0) / 100.0)
-        .label("")
-        .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray));
-    frame.render_widget(gauge, bar);
-    frame.render_widget(
-        Line::from(percentage.map_or_else(|| "—".into(), |p| format!("{p:.1}%"))).right_aligned(),
-        percent,
-    );
-    let size = if snap.total_bytes == 0 {
-        "unknown".into()
-    } else {
-        human_bytes(snap.total_bytes)
-    };
-    let bytes = format!("{} / {size}", human_bytes(snap.bytes_downloaded));
-    let active = entry.ui_status() == TaskUiStatus::Downloading;
-    let speed = if active {
-        human_speed(snap.speed)
-    } else {
-        "—".into()
-    };
-    let eta = if active && snap.total_bytes > 0 && snap.speed > 0 {
-        duration(snap.total_bytes.saturating_sub(snap.bytes_downloaded) / snap.speed)
-    } else {
-        "—".into()
-    };
-    let rate_eta = if entry.ui_status() == TaskUiStatus::Done {
-        "Complete".into()
-    } else if active {
-        format!("{speed}  ETA {eta}")
-    } else {
-        match entry.ui_status() {
-            TaskUiStatus::Paused => "Paused · p resume",
-            TaskUiStatus::Stopped => "Stopped · partial file retained",
-            TaskUiStatus::Failed => "Failed · l details",
-            _ => "Waiting for a slot",
-        }
-        .into()
-    };
-    if narrow {
-        let [size_area, rate_area] =
-            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(metrics);
-        frame.render_widget(Line::from(bytes), size_area);
-        frame.render_widget(Line::from(rate_eta).right_aligned(), rate_area);
-    } else {
-        let [size_area, rate_area] = Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Length(Line::from(rate_eta.as_str()).width() as u16),
-        ])
-        .areas(metrics);
-        frame.render_widget(Line::from(bytes), size_area);
-        frame.render_widget(Line::from(rate_eta).right_aligned(), rate_area);
-    }
-    let blocks = if snap.total_blocks == 0 {
-        "—".into()
-    } else {
-        format!("{}/{}", snap.completed_blocks, snap.total_blocks)
-    };
-    let peak = format!("Peak {} · Blocks {blocks}", human_speed(snap.peak_speed));
-    let host = url::Url::parse(&snap.url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_default();
-    let endgame = if snap.endgame {
-        if narrow {
-            " · EG"
-        } else {
-            " · end-game"
-        }
-    } else {
-        ""
-    };
-    let detail = if narrow || host.is_empty() {
-        format!("{peak}{endgame}")
-    } else {
-        let host_width = (technical.width as usize)
-            .saturating_sub(Line::from(format!(" · {peak}{endgame}")).width());
-        format!("{} · {peak}{endgame}", truncate(&host, host_width))
-    };
-    frame.render_widget(
-        Line::from(truncate(&detail, technical.width as usize)),
-        technical,
-    );
-}
-
-fn duration(seconds: u64) -> String {
-    if seconds >= 3600 {
-        format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60)
-    } else if seconds >= 60 {
-        format!("{}m{:02}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{seconds}s")
-    }
-}
-
 fn panel(title: &str) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
+        .padding(Padding::horizontal(1))
         .border_style(Style::default().fg(Color::Indexed(242)))
         .title(format!(" {title} "))
 }
 
-fn render_connections(frame: &mut Frame, area: Rect, entry: &Entry, scroll: usize) {
+fn render_connections(frame: &mut Frame, area: Rect, entry: &Entry, scroll: usize, framed: bool) {
     let Some(snap) = &entry.snapshot else {
         return;
     };
     let visible = area.height.saturating_sub(3) as usize;
     let start = scroll.min(snap.connections.len().saturating_sub(visible));
+    let history = entry.ui_status() == TaskUiStatus::Done;
+    let name = if history {
+        "Connection history"
+    } else {
+        "Connections"
+    };
     let title = if snap.connections.len() > visible {
         format!(
-            "Connections · {}–{} of {} · [/] scroll",
+            "{name} · {}–{} of {} · [/] scroll",
             start + 1,
             (start + visible).min(snap.connections.len()),
             snap.connections.len()
         )
     } else {
-        format!("Connections · {}", snap.connections.len())
+        format!("{name} · {}", snap.connections.len())
     };
-    let block = panel(&title);
+    let block = if framed {
+        panel(&title)
+    } else {
+        Block::default()
+            .borders(Borders::TOP)
+            .title(format!(" {title} "))
+            .border_style(Style::default().fg(Color::Indexed(242)))
+    };
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if snap.connections.is_empty() {
@@ -384,7 +292,7 @@ fn render_connections(frame: &mut Frame, area: Rect, entry: &Entry, scroll: usiz
             TaskUiStatus::Queued => "Waiting for a download slot",
             TaskUiStatus::Downloading => "Probing server / preparing download",
             TaskUiStatus::Paused => "Paused · partial file retained",
-            TaskUiStatus::Done => "Download complete · no active connections",
+            TaskUiStatus::Done => "No retained connection history",
             TaskUiStatus::Failed => "Download failed · l shows the error and activity",
             TaskUiStatus::Stopped => "Stopped · partial file retained",
         };
@@ -392,66 +300,65 @@ fn render_connections(frame: &mut Frame, area: Rect, entry: &Entry, scroll: usiz
         return;
     }
     let active = entry.ui_status() == TaskUiStatus::Downloading;
-    let wide = area.width >= 80;
+    let wide = inner.width >= 62 && active;
+    let show_state = !history && inner.width >= 42;
+    let mut widths = vec![
+        Constraint::Length(2),
+        Constraint::Fill(1),
+        Constraint::Length(12),
+    ];
+    let mut head = vec![
+        Cell::from("#"),
+        Cell::from("HOST"),
+        Cell::from(Line::from(if active { "SPEED" } else { "RECEIVED" }).right_aligned()),
+    ];
+    if wide {
+        widths.push(Constraint::Length(12));
+        head.push(Cell::from(Line::from("RECEIVED").right_aligned()));
+    }
+    if show_state {
+        widths.push(Constraint::Length(8));
+        head.push(Cell::from("STATE"));
+    }
+    let host_width = inner.width.saturating_sub(
+        2 + 12
+            + if wide { 12 } else { 0 }
+            + if show_state { 8 } else { 0 }
+            + 2 * (widths.len() as u16 - 1),
+    );
     let rows = snap.connections.iter().skip(start).take(visible).map(|c| {
-        let state = if entry.ui_status() == TaskUiStatus::Downloading {
-            if c.segment_id.is_some() {
-                "active"
-            } else {
-                "idle"
-            }
-        } else {
-            status(entry.ui_status()).0
-        };
-        let speed = if active {
+        let value = if active {
             human_speed(c.speed_bytes_per_sec.max(0.0) as u64)
         } else {
             human_bytes(c.bytes_downloaded)
         };
         let mut cells = vec![
-            c.id.to_string(),
-            truncate(
-                &c.addr,
-                area.width
-                    .saturating_sub(if wide && active { 43 } else { 27 }) as usize,
-            ),
-            speed,
+            Cell::from(c.id.to_string()),
+            Cell::from(truncate(&c.addr, host_width as usize)),
+            Cell::from(Line::from(value).right_aligned()),
         ];
-        if wide && active {
-            cells.push(human_bytes(c.bytes_downloaded));
+        if wide {
+            cells.push(Cell::from(
+                Line::from(human_bytes(c.bytes_downloaded)).right_aligned(),
+            ));
         }
-        cells.push(state.into());
+        if show_state {
+            cells.push(Cell::from(if active {
+                if c.segment_id.is_some() {
+                    "active"
+                } else {
+                    "idle"
+                }
+            } else {
+                status(entry.ui_status()).0
+            }));
+        }
         Row::new(cells)
     });
-    let (head, widths) = if wide && active {
-        (
-            vec!["#", "HOST", "SPEED", "RECEIVED", "STATE"],
-            vec![
-                Constraint::Length(3),
-                Constraint::Fill(1),
-                Constraint::Length(12),
-                Constraint::Length(12),
-                Constraint::Length(8),
-            ],
-        )
-    } else {
-        (
-            vec![
-                "#",
-                "HOST",
-                if active { "SPEED" } else { "RECEIVED" },
-                "STATE",
-            ],
-            vec![
-                Constraint::Length(2),
-                Constraint::Fill(1),
-                Constraint::Length(11),
-                Constraint::Length(8),
-            ],
-        )
-    };
     frame.render_widget(
-        Table::new(rows, widths).header(Row::new(head).style(Style::default().fg(Color::Gray))),
+        Table::new(rows, widths)
+            .column_spacing(2)
+            .header(Row::new(head).style(Style::default().fg(Color::Gray))),
         inner,
     );
 }
@@ -468,17 +375,17 @@ fn render_tasks(frame: &mut Frame, area: Rect, entries: &[Entry], selected: usiz
         frame.render_widget(Paragraph::new("Press a to add your first download"), inner);
         return;
     }
-    if inner.width < 48 && (area.height >= 8 || two_line) {
+    if two_line {
         let visible = (inner.height / 2).max(1) as usize;
         let start = selected
             .saturating_sub(visible / 2)
             .min(entries.len().saturating_sub(visible));
         let mut lines = Vec::new();
         for (i, e) in entries.iter().enumerate().skip(start).take(visible) {
-            let (label, color) = status(e.ui_status());
+            let (label, _) = status(e.ui_status());
             let style = if i == selected {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(Color::White)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
@@ -491,23 +398,65 @@ fn render_tasks(frame: &mut Frame, area: Rect, entries: &[Entry], selected: usiz
                 ),
                 style,
             )));
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {label} · {}",
-                    e.progress()
-                        .map_or_else(|| "unknown".into(), |p| format!("{p:.1}%"))
-                ),
-                Style::default().fg(color),
-            )));
+            let percent = e
+                .progress()
+                .map_or_else(|| "—".into(), |p| format!("{p:.1}%"));
+            let size = e.snapshot.as_ref().map_or_else(
+                || "unknown".into(),
+                |snap| {
+                    if inner.width >= 44 && snap.total_bytes > 0 {
+                        format!(
+                            "{} / {}",
+                            human_bytes(snap.bytes_downloaded),
+                            human_bytes(snap.total_bytes)
+                        )
+                    } else {
+                        human_bytes(if e.ui_status() == TaskUiStatus::Queued {
+                            snap.total_bytes
+                        } else {
+                            snap.bytes_downloaded
+                        })
+                    }
+                },
+            );
+            let size_width = inner.width.saturating_sub(20) as usize;
+            lines.push(Line::from(vec![
+                Span::raw(format!("  {label:<8} ")),
+                Span::raw(format!("{:>width$}", size, width = size_width)),
+                Span::raw(format!(" {percent:>7}")),
+            ]));
+            if i == selected {
+                for line in lines.iter_mut().rev().take(2) {
+                    line.style = Style::default()
+                        .bg(Color::Indexed(24))
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD);
+                }
+            }
         }
         frame.render_widget(Paragraph::new(lines), inner);
+        let selection_y = inner.y + selected.saturating_sub(start) as u16 * 2;
+        if selection_y < inner.bottom() {
+            let selected_area = Rect {
+                y: selection_y,
+                height: 2.min(inner.bottom() - selection_y),
+                ..inner
+            };
+            frame.buffer_mut().set_style(
+                selected_area,
+                Style::default()
+                    .bg(Color::Indexed(24))
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
         return;
     }
     let visible = inner.height.saturating_sub(1) as usize;
     let start = selected
         .saturating_sub(visible / 2)
         .min(entries.len().saturating_sub(visible));
-    let filename_width = inner.width.saturating_sub(22) as usize;
+    let filename_width = inner.width.saturating_sub(23) as usize;
     let rows = entries
         .iter()
         .enumerate()
@@ -526,10 +475,11 @@ fn render_tasks(frame: &mut Frame, area: Rect, entries: &[Entry], selected: usiz
                         Style::default().fg(color)
                     },
                 ),
-                Span::raw(
+                Span::raw(format!(
+                    "{:>7}",
                     e.progress()
-                        .map_or_else(|| "—".into(), |p| format!("{p:.1}%")),
-                ),
+                        .map_or_else(|| "—".into(), |p| format!("{p:.1}%"))
+                )),
             ])
             .style(if i == selected {
                 Style::default()
@@ -550,7 +500,9 @@ fn render_tasks(frame: &mut Frame, area: Rect, entries: &[Entry], selected: usiz
                 Constraint::Length(7),
             ],
         )
-        .header(Row::new(["", "FILE", "STATUS", "DONE"]).style(Style::default().fg(Color::Gray))),
+        .header(
+            Row::new(["", "FILE", "STATUS", "   DONE"]).style(Style::default().fg(Color::Gray)),
+        ),
         inner,
     );
 }

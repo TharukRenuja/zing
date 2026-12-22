@@ -450,7 +450,7 @@ fn layouts_preserve_selection_and_transfer_data() {
                 "other.zip",
                 "Connections",
                 "Downloads",
-                "ETA 4s",
+                "ETA",
                 "Peak",
                 "Blocks",
             ] {
@@ -504,7 +504,7 @@ fn failures_empty_queue_and_stay_open_never_auto_close() {
     assert!(!done.should_exit);
     assert!(done.auto_close_delay.is_none());
     let screen = capture(&done, 80, 24);
-    assert!(screen.contains("1 complete"));
+    assert!(screen.contains("1 finished"));
     assert!(!screen.contains("ETA"));
 }
 
@@ -568,4 +568,211 @@ fn wrapped_activity_scrolls_by_visible_rows_without_a_home_dead_zone() {
     assert_eq!(app.activity_scroll, top - 1);
     app.handle_key(KeyCode::End, KeyModifiers::NONE);
     assert!(capture(&app, 40, 20).contains("tail-marker"));
+}
+
+#[test]
+fn classic_groups_peak_before_blocks_and_keeps_equal_lower_panels() {
+    let app = app(&[Stub::new(TaskUiStatus::Downloading, "active.iso")]);
+    let r = crate::layout::unified(
+        ratatui::layout::Rect::new(0, 0, 120, 36),
+        false,
+        crate::layout::Preference::Classic,
+    )
+    .unwrap();
+    assert_eq!(r.connections.height, r.tasks.height);
+    assert!(r.tasks.width > r.connections.width);
+    let screen = capture(&app, 120, 36);
+    let metrics = screen.lines().find(|l| l.contains("ETA 4s")).unwrap();
+    assert!(!metrics.contains("Peak"));
+    let technical = screen
+        .lines()
+        .find(|l| l.contains("Blocks 64/128"))
+        .unwrap();
+    assert!(technical.contains("example.com"));
+    assert!(technical.contains("Peak 2.0 MB/s   Blocks 64/128"));
+    let technical_index = screen
+        .lines()
+        .position(|line| line.contains("Blocks 64/128"))
+        .unwrap();
+    assert!(screen
+        .lines()
+        .nth(technical_index + 1)
+        .unwrap()
+        .contains("Saving to  active.iso"));
+}
+
+#[test]
+fn mode_presentations_have_distinct_details_and_preserve_compact_table() {
+    let mut app = app(&[
+        Stub::new(TaskUiStatus::Downloading, "selected.iso"),
+        Stub::new(TaskUiStatus::Paused, "other.zip"),
+    ]);
+    for layout in [
+        crate::layout::Preference::Classic,
+        crate::layout::Preference::Compact,
+        crate::layout::Preference::Inspector,
+    ] {
+        app.layout = layout;
+        let screen = capture(&app, 120, 36);
+        if let Some(dir) = std::env::var_os("ZING_TUI_CAPTURE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("mode-{}.txt", layout.as_str())),
+                &screen,
+            )
+            .unwrap();
+        }
+        match layout {
+            crate::layout::Preference::Compact => {
+                assert!(screen.contains("FILE"));
+                assert!(screen.contains("STATUS"));
+                let speed = screen.lines().position(|l| l.contains("Speed")).unwrap();
+                let eta = screen.lines().position(|l| l.contains("ETA")).unwrap();
+                assert_eq!(eta, speed + 1);
+            }
+            crate::layout::Preference::Inspector => {
+                assert!(screen.contains("Destination"));
+                let row = screen
+                    .lines()
+                    .find(|l| l.contains("Active") && l.contains("4.0 MB / 8.0 MB"))
+                    .unwrap();
+                assert!(row.find("Active") < row.find("4.0 MB"));
+                assert!(row.find("4.0 MB") < row.find("50.0%"));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn completed_selected_views_do_not_repeat_complete_or_live_connection_states() {
+    let done = Stub::new(TaskUiStatus::Done, "finished.iso");
+    done.snap.lock().unwrap().connections = Stub::new(TaskUiStatus::Downloading, "source")
+        .snap
+        .lock()
+        .unwrap()
+        .connections
+        .clone();
+    let mut app = app(&[done]);
+    for layout in [
+        crate::layout::Preference::Classic,
+        crate::layout::Preference::Compact,
+        crate::layout::Preference::Inspector,
+    ] {
+        app.layout = layout;
+        let screen = capture(&app, 120, 36);
+        assert!(screen.contains("Connection history"));
+        assert!(!screen.contains("ETA"));
+        let rect = crate::layout::unified(ratatui::layout::Rect::new(0, 0, 120, 36), false, layout)
+            .unwrap()
+            .header;
+        let selected = screen
+            .lines()
+            .skip(rect.y as usize)
+            .take(rect.height as usize)
+            .map(|line| {
+                line.chars()
+                    .skip(rect.x as usize)
+                    .take(rect.width as usize)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(selected.matches("Complete").count(), 1, "{selected}");
+    }
+}
+
+#[test]
+fn inspector_displays_known_destination_and_failure_without_url_credentials() {
+    let failed = Stub::new(TaskUiStatus::Failed, "/downloads/actual.zip");
+    failed.snap.lock().unwrap().url = "https://user:secret@example.com/file?token=hidden".into();
+    let mut app = app(&[failed]);
+    app.layout = crate::layout::Preference::Inspector;
+    let screen = capture(&app, 120, 36);
+    assert!(screen.contains("/downloads/actual.zip"));
+    let error = screen.lines().position(|l| l.contains("HTTP 503")).unwrap();
+    let activity = screen.lines().position(|l| l.contains("Activity")).unwrap();
+    assert!(error < activity);
+    assert!(!screen.contains("secret"));
+    assert!(!screen.contains("token=hidden"));
+}
+
+#[test]
+fn detail_values_share_a_left_edge_and_destination_is_last() {
+    let task = Stub::new(TaskUiStatus::Downloading, "/downloads/selected.iso");
+    let mut app = app(&[task]);
+    for preference in [
+        crate::layout::Preference::Compact,
+        crate::layout::Preference::Inspector,
+    ] {
+        app.layout = preference;
+        for (width, height) in [(100, 24), (120, 36)] {
+            let screen = capture(&app, width, height);
+            let field_value = |label: &str, value: &str| {
+                screen
+                    .lines()
+                    .find(|line| line.contains(label) && line.contains(value))
+                    .unwrap()
+                    .find(value)
+                    .unwrap()
+            };
+            let edge = field_value("Downloaded", "4.0 MB / 8.0 MB");
+            for (label, value) in [
+                ("Source", "example.com"),
+                ("Speed", "1.0 MB/s"),
+                ("Peak", "2.0 MB/s"),
+                ("Blocks", "64/128"),
+            ] {
+                assert_eq!(
+                    field_value(label, value),
+                    edge,
+                    "{preference:?} {label}\n{screen}"
+                );
+            }
+            let blocks = screen
+                .lines()
+                .position(|line| line.contains("Blocks") && line.contains("64/128"))
+                .unwrap();
+            let destination = screen
+                .lines()
+                .position(|line| line.contains("Destination"))
+                .unwrap();
+            assert!(destination > blocks);
+            assert!(screen
+                .lines()
+                .nth(destination + 1)
+                .unwrap()
+                .contains("/downloads/selected.iso"));
+        }
+    }
+}
+
+#[test]
+fn inspector_selection_fills_both_rows_including_empty_columns() {
+    let mut app = app(&[
+        Stub::new(TaskUiStatus::Downloading, "a.iso"),
+        Stub::new(TaskUiStatus::Paused, "b.iso"),
+    ]);
+    app.layout = crate::layout::Preference::Inspector;
+    for selected in [0, 1] {
+        app.selected = selected;
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let tasks =
+            crate::layout::unified(ratatui::layout::Rect::new(0, 0, 120, 36), false, app.layout)
+                .unwrap()
+                .tasks;
+        let buffer = terminal.backend().buffer();
+        for row in 0..4 {
+            for x in tasks.x + 2..tasks.right() - 2 {
+                let highlighted =
+                    buffer[(x, tasks.y + 1 + row)].bg == ratatui::style::Color::Indexed(24);
+                assert_eq!(
+                    highlighted,
+                    row as usize / 2 == selected,
+                    "row {row}, col {x}"
+                );
+            }
+        }
+    }
 }

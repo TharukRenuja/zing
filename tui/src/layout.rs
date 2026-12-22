@@ -70,8 +70,26 @@ pub fn unified(area: Rect, input: bool, preference: Preference) -> Option<Unifie
     let header_height = |width: u16| if width < 48 { 7 } else { 6 };
     let (header, connections, tasks) = if area.width < 100 {
         let [header, connections, tasks] = Layout::vertical([
-            Constraint::Length(header_height(body.width)),
-            Constraint::Length(connection_height),
+            Constraint::Length(if preference != Preference::Classic && area.height >= 24 {
+                if area.height >= 32 {
+                    14
+                } else {
+                    9
+                }
+            } else if preference == Preference::Classic && area.height >= 24 {
+                if area.width >= 72 {
+                    9
+                } else {
+                    8
+                }
+            } else {
+                header_height(body.width)
+            }),
+            Constraint::Length(if preference != Preference::Classic && area.height >= 24 {
+                4
+            } else {
+                connection_height
+            }),
             Constraint::Min(6),
         ])
         .areas(body);
@@ -80,69 +98,58 @@ pub fn unified(area: Rect, input: bool, preference: Preference) -> Option<Unifie
         match preference {
             Preference::Classic => {
                 let [header, _, lower] = Layout::vertical([
-                    Constraint::Length(header_height(body.width)),
+                    Constraint::Length(if area.height >= 24 {
+                        9
+                    } else {
+                        header_height(body.width)
+                    }),
                     Constraint::Length(1),
                     Constraint::Fill(1),
                 ])
                 .areas(body);
                 let [left, _, tasks] = Layout::horizontal([
-                    Constraint::Percentage(48),
+                    Constraint::Percentage(40),
                     Constraint::Length(1),
                     Constraint::Fill(1),
                 ])
                 .areas(lower);
-                (
-                    header,
-                    Rect {
-                        height: connection_height.min(left.height),
-                        ..left
-                    },
-                    tasks,
-                )
+                (header, left, tasks)
             }
             Preference::Compact => {
-                let [upper, _, connections] = Layout::vertical([
-                    Constraint::Min(7),
-                    Constraint::Length(1),
-                    Constraint::Length(connection_height),
-                ])
-                .areas(body);
                 let [left, _, tasks] = Layout::horizontal([
-                    Constraint::Percentage(48),
+                    Constraint::Percentage(44),
                     Constraint::Length(1),
                     Constraint::Fill(1),
                 ])
-                .areas(upper);
-                (
-                    Rect {
-                        height: header_height(left.width),
-                        ..left
-                    },
-                    connections,
-                    tasks,
-                )
+                .areas(body);
+                let [header, _, connections] = Layout::vertical([
+                    Constraint::Length(if body.height >= 21 {
+                        16
+                    } else if body.height >= 19 {
+                        14
+                    } else {
+                        12
+                    }),
+                    Constraint::Length(1),
+                    Constraint::Min(4),
+                ])
+                .areas(left);
+                (header, connections, tasks)
             }
             Preference::Inspector => {
                 let [tasks, _, right] = Layout::horizontal([
-                    Constraint::Percentage(34),
+                    Constraint::Percentage(42),
                     Constraint::Length(1),
                     Constraint::Fill(1),
                 ])
                 .areas(body);
                 let [header, _, lower] = Layout::vertical([
-                    Constraint::Length(header_height(right.width)),
+                    Constraint::Length(16.min(right.height.saturating_sub(5))),
                     Constraint::Length(1),
                     Constraint::Fill(1),
                 ])
                 .areas(right);
-                (
-                    header,
-                    Rect {
-                        height: connection_height.min(lower.height),
-                        ..lower
-                    },
-                    tasks,
-                )
+                (header, lower, tasks)
             }
         }
     };
@@ -199,7 +206,7 @@ mod responsive_tests {
                 let r = unified(area, false, preference).unwrap();
                 assert_eq!(r.activity.bottom(), r.footer.top());
                 assert_eq!(r.footer.bottom(), area.bottom());
-                assert!(r.header.height <= 7);
+                assert!(r.header.height <= 16);
                 assert!(r.tasks.height >= 6);
                 assert!(r.connections.height >= 4);
                 for rect in [r.header, r.connections, r.tasks, r.activity] {
