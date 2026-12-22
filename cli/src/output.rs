@@ -129,10 +129,18 @@ pub fn failure(message: &str) -> String {
 }
 
 pub fn not_started(filename: &str) -> String {
+    let label = url::Url::parse(filename)
+        .ok()
+        .map(|url| format!("{}{}", url.authority(), url.path()))
+        .unwrap_or_else(|| crate::progress::base_name(filename).to_owned());
+    let suffix = " — cancelled while queued";
+    let budget = crate::progress::terminal_width().saturating_sub(
+        console::measure_text_width("○ Not started ") + console::measure_text_width(suffix) + 1,
+    );
     format!(
-        "{} {} — cancelled while queued",
-        paint("○ Not started", Role::Warning),
-        paint(crate::progress::base_name(filename), Role::Bold),
+        "{} {}{suffix}",
+        paint("○ Not started", Role::Muted),
+        crate::progress::truncate_name(&label, budget),
     )
 }
 

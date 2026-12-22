@@ -199,6 +199,42 @@ pub fn truncate_name(name: &str, max: usize) -> String {
     format!("{head}...{}", tail.concat())
 }
 
+/// Leave room for the terminal driver's two-character Ctrl+C echo.
+#[derive(Debug)]
+struct ProgressTerminal(console::Term);
+impl indicatif::TermLike for ProgressTerminal {
+    fn width(&self) -> u16 {
+        self.0.size().1.saturating_sub(2).max(1)
+    }
+    fn height(&self) -> u16 {
+        self.0.size().0
+    }
+    fn move_cursor_up(&self, n: usize) -> std::io::Result<()> {
+        self.0.move_cursor_up(n)
+    }
+    fn move_cursor_down(&self, n: usize) -> std::io::Result<()> {
+        self.0.move_cursor_down(n)
+    }
+    fn move_cursor_right(&self, n: usize) -> std::io::Result<()> {
+        self.0.move_cursor_right(n)
+    }
+    fn move_cursor_left(&self, n: usize) -> std::io::Result<()> {
+        self.0.move_cursor_left(n)
+    }
+    fn write_line(&self, s: &str) -> std::io::Result<()> {
+        self.0.write_line(s)
+    }
+    fn write_str(&self, s: &str) -> std::io::Result<()> {
+        self.0.write_str(s)
+    }
+    fn clear_line(&self) -> std::io::Result<()> {
+        self.0.clear_line()
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Per-task render state.
 struct Entry {
     bar: ProgressBar,
@@ -228,9 +264,15 @@ pub struct BarDisplay {
 
 impl BarDisplay {
     pub fn new() -> Self {
-        let mp = Arc::new(MultiProgress::new());
+        let terminal = console::Term::stderr();
+        let target = if terminal.is_term() {
+            indicatif::ProgressDrawTarget::term_like(Box::new(ProgressTerminal(terminal)))
+        } else {
+            indicatif::ProgressDrawTarget::hidden()
+        };
+        let mp = Arc::new(MultiProgress::with_draw_target(target));
         publish(&mp);
-        let width = terminal_width();
+        let width = terminal_width().saturating_sub(2).max(1);
         Self {
             mp,
             bars: HashMap::new(),
@@ -309,7 +351,7 @@ impl BarDisplay {
             return;
         }
         // Re-read the width every tick so a resize is picked up live.
-        let now = terminal_width();
+        let now = terminal_width().saturating_sub(2).max(1);
         if now != self.width {
             self.width = now;
             self.layout = BarLayout::for_width(now);

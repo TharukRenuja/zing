@@ -1871,31 +1871,12 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
         });
     }
 
-    // Final lines are handed to the display rather than printed directly: while
-    // the display is alive it owns the cursor arithmetic. Once it has been
-    // dropped, positioning a line under a two-line bar means guessing how many
-    // rows the bar left behind, and indicatif's own clear is off by one for a
-    // two-line bar, so the first row survives.
-    let (final_tx, final_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<String>)>();
-    // Only the bar display can position a line correctly under itself, so it
-    // takes the final lines. The other modes have no display, so their lines are
-    // printed directly afterwards — onto stderr, because in those modes stdout
-    // carries the response body or the progress JSON and must stay clean.
-    let (bar_handle, unclaimed_finals) = match progress_type {
-        ProgressType::Bar => (
-            Some(tokio::spawn(progress_bar_listener(rx, final_rx))),
-            None,
-        ),
-        other => {
-            let _ = other;
-            (
-                match progress_type {
-                    ProgressType::Json => Some(tokio::spawn(progress_json_writer(rx))),
-                    _ => None,
-                },
-                Some(final_rx),
-            )
-        }
+    // Human outcomes are printed only after this listener has released the
+    // live display. JSON events keep their own stdout listener.
+    let bar_handle = match progress_type {
+        ProgressType::Bar => Some(tokio::spawn(progress_bar_listener(rx))),
+        ProgressType::Json => Some(tokio::spawn(progress_json_writer(rx))),
+        ProgressType::None => None,
     };
 
     let cfg = Config::load(None);
@@ -1967,6 +1948,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
     // task needs the format string.
     let write_out_fmt = args.write_out.clone();
     let mut join_set = tokio::task::JoinSet::new();
+    let mut task_order = std::collections::HashMap::new();
 
     for (i, url) in urls.into_iter().enumerate() {
         // Cloned per iteration, outside the task: the task's `async move` takes
@@ -2068,11 +2050,11 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             cfg.throttle_reprobe.unwrap_or(true)
         };
         let task_id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
-        join_set.spawn(async move {
+        let handle = join_set.spawn(async move {
             let not_started = || {
                 Some(TaskOutcome::NotStarted {
                     id: task_id,
-                    filename: filename.clone(),
+                    filename: url.clone(),
                 })
             };
             if quit_requested.load(Ordering::Acquire) {
@@ -2270,19 +2252,25 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 line: write_out_line(&task, &url, &final_name, started_at, args_w.as_ref()).await,
             }))
         });
+        task_order.insert(handle.id(), i);
     }
 
     // Collect summaries; they are printed only after the bar display has
     // released its lines, otherwise the display erases them.
-    let mut outcomes: Vec<TaskOutcome> = Vec::new();
+    let mut outcomes = Vec::new();
     // A transfer that ends in an error must be visible to a script, so it
     // counts towards the exit status rather than only being printed.
     let mut failed = 0usize;
-    while let Some(result) = join_set.join_next().await {
+    while let Some(result) = join_set.join_next_with_id().await {
+        let id = match &result {
+            Ok((id, _)) => *id,
+            Err(e) => e.id(),
+        };
+        let order = task_order[&id];
         let outcome = match result {
-            Ok(Ok(Some(outcome))) => Some(outcome),
-            Ok(Ok(None)) => None,
-            Ok(Err(e)) => Some(TaskOutcome::Failed(format!("{e}"))),
+            Ok((_, Ok(Some(outcome)))) => Some(outcome),
+            Ok((_, Ok(None))) => None,
+            Ok((_, Err(e))) => Some(TaskOutcome::Failed(format!("{e}"))),
             Err(e) => Some(TaskOutcome::Failed(format!("{e}"))),
         };
         if let Some(outcome) = outcome {
@@ -2296,14 +2284,16 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             {
                 failed += 1;
             }
-            outcomes.push(outcome);
+            outcomes.push((order, outcome));
         }
     }
 
-    // Hand the outcome lines to the display before closing the bus, so they are
-    // printed while it still owns the terminal.
-    let mut separated = false;
-    for outcome in &outcomes {
+    outcomes.sort_by_key(|(order, outcome)| {
+        (matches!(outcome, TaskOutcome::NotStarted { .. }), *order)
+    });
+    let mut result_lines = Vec::new();
+    let mut queued_group = false;
+    for (_, outcome) in &outcomes {
         // None means the task has nothing to report, which is the normal case
         // for a request with no --write-out.
         let printed = match outcome {
@@ -2325,25 +2315,34 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 total,
             } => Some((*id, vec![paused_line(filename, *bytes, *total)])),
         };
-        if let Some((id, lines)) = printed {
-            if !separated {
-                let _ = final_tx.send((0, vec![String::new(), String::new()]));
-                separated = true;
+        if let Some((_, lines)) = printed {
+            if matches!(outcome, TaskOutcome::NotStarted { .. }) && !queued_group {
+                if !result_lines.is_empty() {
+                    result_lines.push(String::new());
+                }
+                queued_group = true;
             }
-            let _ = final_tx.send((id, lines));
+            result_lines.extend(lines);
         }
     }
-    drop(final_tx);
-
     drop(bus);
     if let Some(h) = bar_handle {
         h.await??;
     }
-    if let Some(mut rx) = unclaimed_finals {
-        while let Some((_, lines)) = rx.recv().await {
-            for line in lines {
-                eprintln!("{line}");
+    // The live display is gone: plain stderr writes cannot be padded,
+    // wrapped or repositioned by a subsequent progress frame.
+    if !result_lines.is_empty() {
+        if matches!(progress_type, ProgressType::Bar) {
+            // Ctrl+C may have echoed on the current row while the display
+            // was winding down. Clear that row before the single separator.
+            let terminal = console::Term::stderr();
+            if terminal.is_term() {
+                let _ = terminal.clear_line();
             }
+        }
+        eprintln!();
+        for line in result_lines {
+            eprintln!("{line}");
         }
     }
 
@@ -3404,44 +3403,14 @@ fn download_summary_line(
     output::completion(filename, size, elapsed, checksum_ok)
 }
 
-/// Drive the shared bar display from in-process engine events.
-///
-/// `finals` carries the closing lines for each transfer. They are printed here
-/// rather than by the caller because this task owns the display, and only the
-/// display knows how many rows its bars are holding.
-async fn progress_bar_listener(
-    mut rx: broadcast::Receiver<EngineEvent>,
-    mut finals: tokio::sync::mpsc::UnboundedReceiver<(u64, Vec<String>)>,
-) -> Result<()> {
+/// Drive the live display until all transfer event senders have closed.
+/// The caller prints final results after this task releases the terminal.
+async fn progress_bar_listener(mut rx: broadcast::Receiver<EngineEvent>) -> Result<()> {
     use tokio::sync::broadcast::error::RecvError;
 
     let mut display = BarDisplay::new();
-    let mut finalizing = false;
     loop {
-        // A final line is ordered ahead of further events so a transfer's
-        // closing line cannot be overtaken by another task's progress frame.
-        let event = tokio::select! {
-            biased;
-            line = finals.recv() => {
-                match line {
-                    Some((id, lines)) => {
-                        if !finalizing {
-                            display.finish_all();
-                            finalizing = true;
-                        }
-                        display.print_final(id, &lines);
-                        continue;
-                    }
-                    // Sender dropped: the outcomes are all in, so only events
-                    // remain.
-                    None => rx.recv().await,
-                }
-            }
-            event = rx.recv() => event,
-        };
-        if finalizing && event.is_ok() {
-            continue;
-        }
+        let event = rx.recv().await;
         match event {
             Ok(EngineEvent::TaskCreated { id, url }) => {
                 display.on_created(id, &filename::from_url(&url));
@@ -3472,10 +3441,6 @@ async fn progress_bar_listener(
             Err(RecvError::Closed) => break,
             Err(RecvError::Lagged(n)) => tracing::warn!("Bus lagged by {n}"),
         }
-    }
-    // Any line that arrived after the last event still has to be printed.
-    while let Some((id, lines)) = finals.recv().await {
-        display.print_final(id, &lines);
     }
     display.finish_all();
     Ok(())

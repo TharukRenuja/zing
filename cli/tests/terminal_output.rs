@@ -77,7 +77,12 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
                         } else {
                             "200 OK"
                         };
-                        let header=format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n{ranged}Content-Disposition: attachment; filename=\"long-文件-©-{path}.bin\"\r\nConnection: close\r\n\r\n");
+                        let filename_path = if path.starts_with("three") {
+                            "three"
+                        } else {
+                            path
+                        };
+                        let header=format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n{ranged}Content-Disposition: attachment; filename=\"long-文件-©-{filename_path}.bin\"\r\nConnection: close\r\n\r\n");
                         if stream.write_all(header.as_bytes()).is_err() {
                             return;
                         }
@@ -106,7 +111,7 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
         (80, false, false),
         (120, false, false),
         (80, true, false),
-        (80, false, true),
+        (120, false, true),
         (100, false, false),
     ] {
         stall.store(width == 100, Ordering::Relaxed);
@@ -153,7 +158,14 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
                 if mixed { "fast" } else { "one" }
             ),
             format!("http://127.0.0.1:{port}/two"),
-            format!("http://127.0.0.1:{port}/three"),
+            format!(
+                "http://127.0.0.1:{port}/three{}",
+                if queued {
+                    "gAAAAEncodedToken".repeat(12)
+                } else {
+                    String::new()
+                }
+            ),
         ]);
         if queued {
             command.args(["--max-concurrent", "1"]);
@@ -252,7 +264,9 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
         }
 
         let terminal = InMemoryTerm::new(40, width);
-        terminal.write_line("COMMAND").unwrap();
+        terminal
+            .write_line(&format!("COMMAND {}", "long-command-argument ".repeat(12)))
+            .unwrap();
         terminal
             .write_str(&String::from_utf8_lossy(&captured))
             .unwrap();
@@ -270,6 +284,27 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
             first_result > 0 && rows[first_result - 1].trim().is_empty(),
             "results need a blank separator:\n{screen}"
         );
+        assert!(
+            first_result < 2 || !rows[first_result - 2].trim().is_empty(),
+            "extra top spacing:
+{screen}"
+        );
+        if queued {
+            let queued_row = rows
+                .iter()
+                .position(|row| row.contains("Not started"))
+                .unwrap();
+            assert!(rows[queued_row - 1].trim().is_empty(), "{screen}");
+            assert!(
+                screen[..screen.find("Not started").unwrap()].contains("Paused"),
+                "{screen}"
+            );
+            assert!(
+                raw.contains("\x1b[2m○ Not started"),
+                "queued status should be dim"
+            );
+            assert!(!screen.contains(&"gAAAAEncodedToken".repeat(12)));
+        }
         assert_eq!(
             screen.matches("Paused").count(),
             if queued {
@@ -282,6 +317,15 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
             "width {width}:\n{screen}"
         );
         assert!(!screen.contains("[="), "width {width}:\n{screen}");
+        assert!(!screen.contains(" blocks  ·  "), "stale heading:\n{screen}");
+        if !queued {
+            let positions = [if mixed { "fast" } else { "one" }, "two", "three"]
+                .map(|name| screen.find(&format!("©-{name}.bin")).unwrap());
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "input order changed:\n{screen}"
+            );
+        }
         assert_eq!(
             screen.matches("Not started").count(),
             if queued { 2 } else { 0 },
@@ -309,10 +353,13 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
         for file in [if mixed { "fast" } else { "one" }, "two", "three"] {
             let path = root.path().join(format!("long-文件-©-{file}.bin"));
             if queued && !path.exists() {
-                assert!(
-                    screen.contains(&format!("Not started {file} — cancelled while queued")),
-                    "{screen}"
-                );
+                if file != "three" {
+                    assert!(
+                        screen
+                            .contains(&format!("127.0.0.1:{port}/{file} — cancelled while queued")),
+                        "{screen}"
+                    );
+                }
                 continue;
             }
             if file == "fast" {
