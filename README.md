@@ -165,18 +165,18 @@ zing --standalone https://example.com/file.zip
 zing tui https://example.com/file1.zip https://example.com/file2.zip
 
 # With download settings
-zing tui -d downloads/ -n 8 -r 2MB https://example.com/file.zip
+zing tui -W downloads/ -N 8 -r 2MB https://example.com/file.zip
 
 # Standalone even if the daemon is running
 zing tui --standalone https://example.com/file.zip
 ```
 
-The TUI accepts the same download flags as `zing download`:
+The TUI supports these download flags (see the limitations below):
 
 | Flag | Description |
 | --- | --- |
-| `-n, --connections` | Max parallel connections per download (default: unlimited) |
-| `-d, --dir` | Output directory |
+| `-N, --connections` | Max parallel connections per download (default: automatic) |
+| `-W, --dir` | Output directory |
 | `-o, --output` | Output filename |
 | `-r, --max-download-rate` | Max download rate (500KB, 2MB, 1.5GB, 0 = unlimited) |
 | `-S, --max-filesize` | Max file size; skips download if Content-Length exceeds this |
@@ -211,9 +211,29 @@ The TUI accepts the same download flags as `zing download`:
 | `P` | Pause / resume all |
 | `x` | Stop selected |
 | `r` | Remove selected |
-| `a` | Add a URL to the queue |
+| `a` | Add a URL using this session’s launch options |
+| `v` | Cycle classic, compact, and inspector layouts for this session |
+| `l` / `?` | Open activity / help |
+| `R` | Retry selected failed download |
+| `s` / `x` | Stop selected; retain partial files |
+| `o` | Keep open after completion (works during a transfer too) |
 
-The TUI shows per-task status (queued / downloading / paused / done / failed), progress blocks, speed, and live per-connection info, plus a logs panel.
+The selected download always shows progress, size, speed beside ETA, source, peak speed, blocks, and connection details. The download list stays visible. Classic places connections and downloads side by side; compact puts the selected summary beside the list with connections below; inspector gives the list a left column and the selected download and connections a larger right column. Narrow terminals use a stacked layout with the same controls.
+
+Save your preference in the normal zing configuration:
+
+```sh
+zing config set tui.layout classic       # classic, compact, inspector
+zing config set tui.auto_close on_success # on_success or never
+zing config set tui.close_delay_seconds 5 # 0–86400 seconds
+zing tui --layout inspector --keep-open https://example.com/file.zip
+```
+
+`zing config edit` also offers these settings. `--layout` overrides the saved layout; `v` changes only the current session. After every download succeeds, the TUI closes after five seconds by default. Press `o` at any time to stay open, or use `--keep-open`. Typing a URL, opening help/activity, or confirming removal resets the countdown. Empty queues, failures, paused downloads, and stopped downloads stay open.
+
+**Options and feature support.** Explicit command-line flags take priority over saved defaults, then built-in defaults. Plain downloads and TUI launches share saved connections, proxy, rate, concurrency, retries, timeouts, end-game, re-probe, content-disposition, and file-conflict preferences. The TUI uses safe auto-renaming when overwrite is not requested, because it has no file-conflict prompt. URLs added or retried in the TUI inherit the launch options; daemon mode also forwards Digest credentials and cookie file options.
+
+The TUI manages HTTP(S) file downloads. It does not expose every CLI workflow: request bodies/custom methods, stdout piping, checksum/Metalink workflows, scheduling, and other specialized commands remain CLI operations. Launch options are not editable mid-transfer in this version: use pause/resume/stop/remove/retry controls, or start a new session to change connection counts, rates, headers, or proxy settings. Selecting a layout changes presentation only. In daemon mode, the launch concurrency limit applies to the daemon’s shared queue; active downloads finish normally when the limit is lowered. Stop and removal retain downloaded files and resume state.
 
 </details>
 

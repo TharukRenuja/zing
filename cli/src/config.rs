@@ -52,6 +52,39 @@ pub struct Config {
     pub auto: AutoConfig,
     #[serde(default = "default_retry_after_max_seconds")]
     pub retry_after_max_seconds: u64,
+    #[serde(default)]
+    pub tui: TuiConfig,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct TuiConfig {
+    pub layout: String,
+    pub auto_close: String,
+    pub close_delay_seconds: u64,
+}
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            layout: "classic".into(),
+            auto_close: "on_success".into(),
+            close_delay_seconds: 5,
+        }
+    }
+}
+impl TuiConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.layout.as_str(), "classic" | "compact" | "inspector") {
+            return Err("tui.layout must be classic, compact, or inspector".into());
+        }
+        if !matches!(self.auto_close.as_str(), "on_success" | "never") {
+            return Err("tui.auto_close must be on_success or never".into());
+        }
+        if self.close_delay_seconds > 86400 {
+            return Err("tui.close_delay_seconds must be at most 86400".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -117,6 +150,7 @@ impl Default for Config {
             post_download_action: None,
             auto: AutoConfig::default(),
             retry_after_max_seconds: default_retry_after_max_seconds(),
+            tui: TuiConfig::default(),
         }
     }
 }
@@ -179,4 +213,24 @@ impl Config {
 
 fn default_config_path() -> Option<PathBuf> {
     Some(zing_core::util::config_path())
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+    #[test]
+    fn old_config_files_get_safe_presentation_defaults() {
+        let c: Config = serde_json::from_str(r#"{"default_connections":4}"#).unwrap();
+        assert_eq!(c.default_connections, Some(4));
+        assert_eq!(c.tui.layout, "classic");
+        assert_eq!(c.tui.auto_close, "on_success");
+        assert_eq!(c.tui.close_delay_seconds, 5);
+    }
+    #[test]
+    fn partial_tui_settings_preserve_other_defaults() {
+        let c: Config = serde_json::from_str(r#"{"tui":{"layout":"inspector"}}"#).unwrap();
+        assert_eq!(c.tui.layout, "inspector");
+        assert_eq!(c.tui.close_delay_seconds, 5);
+        assert!(c.tui.validate().is_ok());
+    }
 }

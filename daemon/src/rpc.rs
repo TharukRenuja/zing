@@ -978,6 +978,10 @@ mod tests {
             "method": "POST",
             "body": "hello=1",
             "body_content_type": "text/x-test",
+            "digest": true,
+            "digest_user": "demo:password",
+            "load_cookies": "cookies-in.txt",
+            "save_cookies": "cookies-out.txt",
         });
         let req = make_req("zing.addUri", Some(params));
         let resp = handle_request(req, TEST_TOKEN, &mgr, &stx).await;
@@ -985,6 +989,9 @@ mod tests {
         let id = resp.result.unwrap()["id"].as_u64().unwrap();
 
         let info = mgr.get_task(id).await.expect("task should exist");
+        assert_eq!(info.opts.digest_user.as_deref(), Some("demo:password"));
+        assert_eq!(info.opts.load_cookies.as_deref(), Some("cookies-in.txt"));
+        assert_eq!(info.opts.save_cookies.as_deref(), Some("cookies-out.txt"));
         assert!(!info.end_game, "end_game was dropped");
         assert!(!info.throttle_reprobe, "throttle_reprobe was dropped");
         assert_eq!(info.opts.retry_count, 9, "retry was dropped");

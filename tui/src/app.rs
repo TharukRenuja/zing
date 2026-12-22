@@ -71,6 +71,9 @@ struct AddJob {
 }
 
 pub struct TuiApp {
+    layout: crate::layout::Preference,
+    auto_close_delay: Option<Duration>,
+    close_deadline: Option<Instant>,
     entries: Vec<Entry>,
     selected: usize,
     logs: LogBuffer,
@@ -98,6 +101,9 @@ impl TuiApp {
             Some(Arc::new(tokio::sync::Semaphore::new(opts.max_concurrent)))
         };
         let mut app = Self {
+            layout: opts.layout,
+            auto_close_delay: opts.auto_close_delay,
+            close_deadline: None,
             entries: Vec::new(),
             selected: 0,
             logs: opts.logs,
@@ -145,6 +151,7 @@ impl TuiApp {
     async fn run_inner(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.should_exit {
             self.refresh().await;
+            self.update_completion(Instant::now());
             terminal.draw(|frame| self.draw(frame))?;
             if event::poll(Duration::from_millis(50))? {
                 match event::read()? {
@@ -185,6 +192,12 @@ impl TuiApp {
             InputMode::AddUrl { buffer, error } => (Some(buffer.as_str()), error.as_deref()),
         };
         widgets::ViewState {
+            layout: self.layout,
+            countdown: self.close_deadline.map(|d| {
+                d.saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .saturating_add(1)
+            }),
             input,
             input_error,
             overlay: self.overlay,
@@ -282,7 +295,40 @@ impl TuiApp {
         }
     }
 
+    fn update_completion(&mut self, now: Instant) {
+        let ready = !self.entries.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|e| e.ui_status() == TaskUiStatus::Done)
+            && self.add_job.is_none()
+            && matches!(self.input, InputMode::None)
+            && self.overlay == Overlay::None
+            && !self.confirm_remove;
+        if !ready {
+            self.close_deadline = None;
+            return;
+        }
+        if let Some(delay) = self.auto_close_delay {
+            let deadline = self.close_deadline.get_or_insert_with(|| now + delay);
+            if now >= *deadline {
+                self.should_exit = true;
+            }
+        }
+    }
+
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        if code == KeyCode::Char('o')
+            && matches!(self.input, InputMode::None)
+            && self.overlay == Overlay::None
+            && !self.confirm_remove
+        {
+            self.auto_close_delay = None;
+            self.close_deadline = None;
+            self.notice = Some("Keep open enabled for this session.".into());
+            return;
+        }
+        self.close_deadline = None;
         if let InputMode::AddUrl { buffer, error } = &mut self.input {
             match code {
                 KeyCode::Esc => self.input = InputMode::None,
@@ -360,6 +406,10 @@ impl TuiApp {
         }
         match code {
             KeyCode::Esc => self.should_exit = true,
+            KeyCode::Char('v') => {
+                self.layout = self.layout.next();
+                self.notice = Some(format!("Layout: {} (this session).", self.layout.as_str()));
+            }
             KeyCode::Char('a') if self.factory.is_some() && self.add_job.is_none() => {
                 self.input = InputMode::AddUrl {
                     buffer: String::new(),

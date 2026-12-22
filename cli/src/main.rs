@@ -6,6 +6,7 @@ mod config;
 mod daemon_client;
 mod extension;
 mod native_host;
+mod options;
 mod progress;
 #[cfg(feature = "tui")]
 mod remote_task;
@@ -16,6 +17,8 @@ use args::{
 };
 use base64::Engine;
 use clap::CommandFactory;
+use clap::FromArgMatches;
+#[cfg(test)]
 use clap::Parser;
 use clap_complete::generate;
 use color_eyre::eyre::bail;
@@ -930,7 +933,9 @@ fn main() -> Result<()> {
         return native_host::run().map_err(|e| color_eyre::eyre::eyre!(e));
     }
 
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches)?;
+    options::apply_config(&mut args, &matches, &Config::load(None))?;
 
     // -v stands in for curl's verbose flag. zing's tracing is far more detailed
     // than a wire dump, so the flag raises the level rather than adding its own
@@ -1137,6 +1142,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             };
         }
         Some(Commands::Tui {
+            layout,
+            keep_open,
             urls,
             connections,
             dir,
@@ -1170,6 +1177,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             #[cfg(not(feature = "tui"))]
             {
                 let _ = (
+                    layout,
+                    keep_open,
                     urls,
                     connections,
                     dir,
@@ -1213,10 +1222,24 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 use zing_tui::task::{LocalTask, TaskControl};
                 use zing_tui::{TaskFactory, TuiOptions};
 
-                if urls.is_empty() {
-                    eprintln!("error: at least one URL is required");
-                    std::process::exit(1);
+                let mut presentation = Config::load(None).tui;
+                if let Some(layout) = layout {
+                    presentation.layout = layout;
                 }
+                presentation
+                    .validate()
+                    .map_err(|e| color_eyre::eyre::eyre!(e))?;
+                let layout = presentation
+                    .layout
+                    .parse::<zing_tui::layout::Preference>()
+                    .map_err(|e| color_eyre::eyre::eyre!(e))?;
+                let auto_close_delay = if keep_open || presentation.auto_close == "never" {
+                    None
+                } else {
+                    Some(std::time::Duration::from_secs(
+                        presentation.close_delay_seconds,
+                    ))
+                };
 
                 let _ = auto_file_renaming;
 
@@ -1246,9 +1269,17 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
 
                 if daemon_ok {
                     tracing::debug!("zing daemon detected, TUI driving daemon tasks");
+                    daemon_client::set_max_concurrent(max_concurrent)
+                        .await
+                        .map_err(|e| {
+                            color_eyre::eyre::eyre!("Cannot apply download concurrency: {e}")
+                        })?;
 
                     let cfg = Config::load(None);
-                    let download_dir = dir.clone().unwrap_or_else(|| cfg.download_dir());
+                    let download_dir =
+                        std::path::absolute(dir.clone().unwrap_or_else(|| cfg.download_dir()))?;
+                    let load_cookies = options::daemon_path(load_cookies.as_deref())?;
+                    let save_cookies = options::daemon_path(save_cookies.as_deref())?;
                     tokio::fs::create_dir_all(&download_dir)
                         .await
                         .map_err(|e| {
@@ -1294,14 +1325,17 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                             "content_disposition": use_cd,
                             "auto_file_renaming": true,
                             "allow_overwrite": allow_overwrite,
-                            "end_game": end_game,
-                            "throttle_reprobe": throttle_reprobe,
+                            "end_game": !no_end_game,
+                            "throttle_reprobe": !no_throttle_reprobe,
                             "user_agent": user_agent,
                             "retry": retry,
                             "retry_wait": retry_wait,
                             "connect_timeout": connect_timeout,
                             "max_time": max_time,
                             "digest": digest,
+                            "digest_user": if digest { user.clone() } else { None },
+                            "load_cookies": load_cookies,
+                            "save_cookies": save_cookies,
                         })
                     };
 
@@ -1360,6 +1394,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                         logs,
                         max_concurrent,
                         factory: Some(factory),
+                        layout,
+                        auto_close_delay,
                     })
                     .await
                     {
@@ -1535,6 +1571,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                     logs,
                     max_concurrent,
                     factory: Some(factory),
+                    layout,
+                    auto_close_delay,
                 })
                 .await
                 {
@@ -1654,7 +1692,10 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
         tracing::debug!("zing daemon detected, proxying commands");
 
         let cfg = Config::load(None);
-        let download_dir = args.dir.clone().unwrap_or_else(|| cfg.download_dir());
+        let download_dir =
+            std::path::absolute(args.dir.clone().unwrap_or_else(|| cfg.download_dir()))?;
+        let load_cookies = options::daemon_path(args.load_cookies.as_deref())?;
+        let save_cookies = options::daemon_path(args.save_cookies.as_deref())?;
         let download_dir_str = download_dir.to_string_lossy().to_string();
 
         let mut handles = Vec::new();
@@ -1683,9 +1724,9 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             "Downloading via the zing daemon ({} URL(s)). The transfer keeps running if you Ctrl+C.",
             urls.len()
         );
-        if args.max_concurrent > 0 {
-            let _ = daemon_client::set_max_concurrent(args.max_concurrent).await;
-        }
+        daemon_client::set_max_concurrent(args.max_concurrent)
+            .await
+            .map_err(|e| color_eyre::eyre::eyre!("Cannot apply download concurrency: {e}"))?;
         let mut daemon_ids: Vec<u64> = Vec::new();
         for url_str in &urls {
             let params = serde_json::json!({
@@ -1717,6 +1758,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 "include_response_headers": spec.include_response_headers,
                 "user_agent": args.user_agent,
                 "digest": args.digest,
+                "digest_user": if args.digest { args.user.clone() } else { None },
                 "netrc": args.netrc,
                 "retry": args.retry,
                 "retry_wait": args.retry_wait,
@@ -1724,8 +1766,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 "max_time": args.max_time,
                 "cert": args.cert,
                 "cert_key": args.cert_key,
-                "load_cookies": args.load_cookies,
-                "save_cookies": args.save_cookies,
+                "load_cookies": load_cookies,
+                "save_cookies": save_cookies,
                 "content_disposition": use_cd,
             });
             // Subscribe before adding the task: the daemon starts it
@@ -2862,6 +2904,12 @@ async fn run_config(conf: &args::ConfigArgs) -> Result<()> {
             let parsed: serde_json::Value =
                 serde_json::from_str(value).unwrap_or(serde_json::Value::String(value.clone()));
             set_dotted(&mut cfg, key, parsed);
+            if key == "tui" || key.starts_with("tui.") {
+                let preferences: config::TuiConfig = serde_json::from_value(cfg["tui"].clone())?;
+                preferences
+                    .validate()
+                    .map_err(|e| color_eyre::eyre::eyre!(e))?;
+            }
             tokio::fs::write(&path, serde_json::to_string_pretty(&cfg)?).await?;
             println!("Set config: {} = {} (in {})", key, value, path.display());
         }
@@ -2968,6 +3016,13 @@ async fn run_config_edit() -> Result<()> {
         }
     );
     println!();
+
+    println!("  \x1b[1mTerminal UI\x1b[0m");
+    println!("    Layout: {}", cfg.tui.layout);
+    println!(
+        "    Auto-close: {} ({}s)",
+        cfg.tui.auto_close, cfg.tui.close_delay_seconds
+    );
 
     use dialoguer::{theme::ColorfulTheme, Input, Select};
 
@@ -3094,6 +3149,32 @@ async fn run_config_edit() -> Result<()> {
         cfg.retry_after_max_seconds = n;
     }
 
+    let layouts = ["classic", "compact", "inspector"];
+    let selected = Select::with_theme(&ColorfulTheme::default())
+        .with_prompt("TUI layout")
+        .items(&layouts)
+        .default(
+            layouts
+                .iter()
+                .position(|name| *name == cfg.tui.layout)
+                .unwrap_or(0),
+        )
+        .interact()?;
+    cfg.tui.layout = layouts[selected].into();
+    let close = Select::with_theme(&ColorfulTheme::default())
+        .with_prompt("Close TUI after successful downloads?")
+        .items(&["After countdown", "Keep open"])
+        .default(usize::from(cfg.tui.auto_close == "never"))
+        .interact()?;
+    cfg.tui.auto_close = if close == 0 { "on_success" } else { "never" }.into();
+    if close == 0 {
+        cfg.tui.close_delay_seconds = Input::<u64>::with_theme(&ColorfulTheme::default())
+            .with_prompt("Completion countdown in seconds")
+            .with_initial_text(cfg.tui.close_delay_seconds.to_string())
+            .interact_text()?;
+    }
+
+    cfg.tui.validate().map_err(|e| color_eyre::eyre::eyre!(e))?;
     if let Err(e) = cfg.save() {
         eprintln!("Failed to save config: {e}");
     } else {

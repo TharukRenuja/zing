@@ -116,6 +116,8 @@ fn app(tasks: &[Arc<Stub>]) -> TuiApp {
             .collect(),
         logs: LogBuffer::new(20),
         max_concurrent: 3,
+        layout: crate::layout::Preference::Classic,
+        auto_close_delay: None,
         factory: None,
     });
     for (entry, task) in app.entries.iter_mut().zip(tasks) {
@@ -139,6 +141,7 @@ fn capture(app: &TuiApp, width: u16, height: u16) -> String {
         })
         .unwrap();
     let buffer = terminal.backend().buffer();
+
     (0..height)
         .map(|y| {
             (0..width)
@@ -206,7 +209,11 @@ fn speed_is_immediately_left_of_eta_and_right_aligned() {
     for (width, height) in [(40, 20), (80, 24), (120, 36)] {
         let screen = capture(&app, width, height);
         let line = screen.lines().find(|l| l.contains("ETA 4s")).unwrap();
-        assert!(line.trim_end().ends_with("1.0 MB/s  ETA 4s"), "{line}");
+        assert!(
+            line.trim_end_matches([' ', '│'])
+                .ends_with("1.0 MB/s  ETA 4s"),
+            "{line}"
+        );
         assert!(
             line.find("1.0 MB/s").unwrap() >= width as usize - 25,
             "{line}"
@@ -241,7 +248,10 @@ fn selected_status_is_independent_of_other_paused_tasks() {
         Stub::new(TaskUiStatus::Paused, "paused.zip"),
     ]);
     let screen = capture(&app, 80, 24);
-    let heading = screen.lines().nth(1).unwrap();
+    let heading = screen
+        .lines()
+        .find(|line| line.contains("active.iso"))
+        .unwrap();
     assert!(
         heading.contains("active.iso") && heading.contains("Active"),
         "{heading}"
@@ -414,7 +424,109 @@ fn connection_scrolling_has_no_dead_zone_after_reaching_the_end() {
         terminal.draw(|f| app.draw(f)).unwrap();
     }
     assert!(capture(&app, 80, 24).contains("203.0.113.8"));
+    let end_scroll = app.connection_scroll;
     app.handle_key(KeyCode::Char('['), KeyModifiers::NONE);
     terminal.draw(|f| app.draw(f)).unwrap();
-    assert!(capture(&app, 80, 24).contains("203.0.113.1"));
+    assert_eq!(app.connection_scroll, end_scroll - 1);
+    assert!(capture(&app, 80, 24).contains(&format!("203.0.113.{end_scroll}")));
+}
+
+#[test]
+fn layouts_preserve_selection_and_transfer_data() {
+    let mut app = app(&[
+        Stub::new(TaskUiStatus::Downloading, "selected.iso"),
+        Stub::new(TaskUiStatus::Paused, "other.zip"),
+    ]);
+    for layout in [
+        crate::layout::Preference::Classic,
+        crate::layout::Preference::Compact,
+        crate::layout::Preference::Inspector,
+    ] {
+        app.layout = layout;
+        for (width, height) in [(40, 20), (80, 24), (100, 24), (120, 36)] {
+            let screen = capture(&app, width, height);
+            for label in [
+                "selected.iso",
+                "other.zip",
+                "Connections",
+                "Downloads",
+                "ETA 4s",
+                "Peak",
+                "Blocks",
+            ] {
+                assert!(
+                    screen.contains(label),
+                    "{layout:?} {width}x{height}: missing {label}\n{screen}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn completion_countdown_only_closes_success_and_resets_for_inspection() {
+    let mut app = app(&[Stub::new(TaskUiStatus::Done, "complete.zip")]);
+    app.auto_close_delay = Some(Duration::from_secs(5));
+    let now = Instant::now();
+    app.update_completion(now);
+    assert!(!app.should_exit);
+    app.overlay = Overlay::Help;
+    app.update_completion(now + Duration::from_secs(10));
+    assert!(app.close_deadline.is_none());
+    assert!(!app.should_exit);
+    app.overlay = Overlay::None;
+    app.update_completion(now + Duration::from_secs(10));
+    app.update_completion(now + Duration::from_secs(15));
+    assert!(app.should_exit);
+}
+
+#[test]
+fn failures_empty_queue_and_stay_open_never_auto_close() {
+    for state in [
+        TaskUiStatus::Failed,
+        TaskUiStatus::Stopped,
+        TaskUiStatus::Paused,
+    ] {
+        let mut app = app(&[Stub::new(state, "file.zip")]);
+        app.auto_close_delay = Some(Duration::ZERO);
+        app.update_completion(Instant::now());
+        assert!(!app.should_exit);
+    }
+    let mut empty = app(&[]);
+    empty.auto_close_delay = Some(Duration::ZERO);
+    empty.update_completion(Instant::now());
+    assert!(!empty.should_exit);
+    let mut done = app(&[Stub::new(TaskUiStatus::Done, "complete.zip")]);
+    done.auto_close_delay = Some(Duration::from_secs(5));
+    done.update_completion(Instant::now());
+    done.handle_key(KeyCode::Char('o'), KeyModifiers::NONE);
+    done.update_completion(Instant::now() + Duration::from_secs(30));
+    assert!(!done.should_exit);
+    assert!(done.auto_close_delay.is_none());
+    let screen = capture(&done, 80, 24);
+    assert!(screen.contains("1 complete"));
+    assert!(!screen.contains("ETA"));
+}
+
+#[test]
+fn keep_open_during_transfer_never_stops_download_and_stop_is_unambiguous() {
+    let task = Stub::new(TaskUiStatus::Downloading, "active.iso");
+    let mut app = app(std::slice::from_ref(&task));
+    app.auto_close_delay = Some(Duration::from_secs(5));
+    app.handle_key(KeyCode::Char('o'), KeyModifiers::NONE);
+    assert_eq!(task.ui_status(), TaskUiStatus::Downloading);
+    assert!(app.auto_close_delay.is_none());
+    app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE);
+    assert_eq!(task.ui_status(), TaskUiStatus::Stopped);
+}
+
+#[test]
+fn spare_width_preserves_connection_addresses_and_inactive_metrics_are_useful() {
+    let task = Stub::new(TaskUiStatus::Stopped, "retained.iso");
+    let app = app(&[task]);
+    let screen = capture(&app, 120, 36);
+    assert!(screen.contains("203.0.113.1"), "{screen}");
+    assert!(screen.contains("partial file retained"), "{screen}");
+    assert!(screen.contains("1 stopped"), "{screen}");
+    assert!(!screen.contains("ETA"), "{screen}");
 }

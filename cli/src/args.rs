@@ -8,7 +8,7 @@ pub enum ProgressType {
     None,
 }
 
-fn parse_bandwidth(s: &str) -> Result<u64, String> {
+pub(crate) fn parse_bandwidth(s: &str) -> Result<u64, String> {
     if s.trim() == "0" {
         return Ok(0);
     }
@@ -466,6 +466,10 @@ pub enum Commands {
 
     #[command(name = "tui", about = "Launch the terminal UI for downloads")]
     Tui {
+        #[arg(long, value_parser = ["classic", "compact", "inspector"], help = "TUI layout (overrides tui.layout)")]
+        layout: Option<String>,
+        #[arg(long, help = "Keep the TUI open after successful downloads")]
+        keep_open: bool,
         #[arg(help = "URLs to download")]
         urls: Vec<String>,
 

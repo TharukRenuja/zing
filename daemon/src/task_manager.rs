@@ -1,10 +1,11 @@
+use crate::concurrency::Limit;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{broadcast, Mutex, Semaphore};
+use tokio::sync::{broadcast, Mutex};
 use zing_core::downloader::{ConflictPolicy, DownloadTask};
 use zing_core::engine::event::{EngineEvent, EventBus, TaskId};
 use zing_core::storage::ControlFile;
@@ -227,7 +228,7 @@ pub struct TaskManager {
     worker_handles: Arc<Mutex<HashMap<TaskId, tokio::task::JoinHandle<()>>>>,
     bus: EventBus,
     session_path: PathBuf,
-    semaphore: Arc<Mutex<Option<Arc<Semaphore>>>>,
+    concurrency: Arc<Limit>,
     pending_confirmations: Arc<Mutex<HashMap<u64, serde_json::Value>>>,
     auto_max_connections: Option<usize>,
     auto_small_threshold: Option<u64>,
@@ -272,7 +273,7 @@ impl TaskManager {
             worker_handles: Arc::new(Mutex::new(HashMap::new())),
             bus: EventBus::new(),
             session_path,
-            semaphore: Arc::new(Mutex::new(None)),
+            concurrency: Limit::new(0),
             pending_confirmations: Arc::new(Mutex::new(HashMap::new())),
             auto_max_connections,
             auto_small_threshold,
@@ -281,20 +282,13 @@ impl TaskManager {
     }
 
     pub fn with_max_concurrent(max_concurrent: usize) -> Self {
-        let mut mgr = Self::new();
-        if max_concurrent > 0 {
-            mgr.semaphore = Arc::new(Mutex::new(Some(Arc::new(Semaphore::new(max_concurrent)))));
-        }
+        let mgr = Self::new();
+        mgr.concurrency.set(max_concurrent);
         mgr
     }
 
     pub async fn set_max_concurrent(&self, max_concurrent: usize) {
-        if max_concurrent > 0 {
-            let mut guard = self.semaphore.lock().await;
-            if guard.is_none() {
-                *guard = Some(Arc::new(Semaphore::new(max_concurrent)));
-            }
-        }
+        self.concurrency.set(max_concurrent);
     }
 
     pub fn event_bus(&self) -> &EventBus {
@@ -570,7 +564,7 @@ impl TaskManager {
             }
         };
 
-        let semaphore = self.semaphore.lock().await.clone();
+        let concurrency = self.concurrency.clone();
         let tasks_arc2 = Arc::clone(&self.tasks);
         let dl_tasks_arc = Arc::clone(&self.download_tasks);
         let bus = self.bus.clone();
@@ -627,12 +621,7 @@ impl TaskManager {
             // Wait for a concurrency slot (tasks queue here as `Pending`). The
             // permit must be held for the whole worker lifetime, so it is bound
             // in the outer scope rather than inside an `if let` block.
-            let permit = if let Some(ref sem) = semaphore {
-                Some(sem.acquire().await.expect("concurrency semaphore closed"))
-            } else {
-                None
-            };
-            let _permit = permit;
+            let _permit = concurrency.acquire().await;
 
             let should_run = {
                 let mut tasks = tasks_arc2.lock().await;

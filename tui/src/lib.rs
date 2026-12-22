@@ -23,6 +23,8 @@ pub type TaskFactory = Arc<
 >;
 
 pub struct TuiOptions {
+    pub layout: layout::Preference,
+    pub auto_close_delay: Option<std::time::Duration>,
     /// Tasks to display and drive. The TUI spawns each task's run loop.
     pub tasks: Vec<Arc<dyn TaskControl>>,
     /// Shared tracing buffer rendered in the logs panel.
