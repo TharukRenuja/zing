@@ -16,15 +16,19 @@ pub(crate) fn parse_bandwidth(s: &str) -> Result<u64, String> {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "zing", version, about = "A modern HTTP downloader with segmented concurrent downloads", long_about = None, disable_help_subcommand = true)]
+#[command(name = "zing", version, about = "A modern download manager with adaptive connection tuning, resumable transfers, and background scheduling.", long_about = None, disable_help_subcommand = true, disable_help_flag = true)]
 pub struct Args {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
-    #[arg(hide = true)]
+    #[arg(value_name = "URL", help = "URLs to download")]
     pub urls: Vec<String>,
 
+    #[arg(short='h', long="help", num_args=0..=1, default_missing_value="overview", value_name="TOPIC", value_parser=crate::help::TOPICS, hide_possible_values=true, help="Show help, a topic, or all options")]
+    pub help: Option<String>,
+
     #[arg(long = "output", short = 'o', help = "Output filename")]
+    #[arg(value_name = "FILE")]
     pub output: Option<PathBuf>,
 
     #[arg(
@@ -33,6 +37,7 @@ pub struct Args {
         short = 'W',
         help = "Directory to save files in"
     )]
+    #[arg(value_name = "DIR")]
     pub dir: Option<PathBuf>,
 
     #[arg(
@@ -40,6 +45,7 @@ pub struct Args {
         short = 'N',
         help = "Parallel connections (default: adaptive)"
     )]
+    #[arg(value_name = "COUNT")]
     pub connections: Option<usize>,
 
     #[arg(
@@ -53,7 +59,7 @@ pub struct Args {
         long = "progress",
         value_enum,
         default_value = "bar",
-        help = "Progress output type: bar, json, or none"
+        help = "Progress output format"
     )]
     pub progress: ProgressType,
 
@@ -65,15 +71,17 @@ pub struct Args {
         short = 'r',
         value_parser = parse_bandwidth,
         default_value = "0",
-        help = "Max download rate (500KB, 2MB, 1.5GB, 0 = unlimited)"
+        help = "Limit download speed (e.g. 2MB; 0 = unlimited)"
     )]
+    #[arg(value_name = "RATE")]
     pub max_download_rate: u64,
 
     #[arg(
         long = "max-concurrent",
         default_value = "3",
-        help = "Max concurrent downloads (default: 3, 0 = unlimited)"
+        help = "Max concurrent downloads (0 = unlimited)"
     )]
+    #[arg(value_name = "COUNT")]
     pub max_concurrent: usize,
 
     #[arg(
@@ -83,6 +91,7 @@ pub struct Args {
         default_value = "0",
         help = "Max file size (500KB, 2MB, 1GB, 0 = unlimited). Skips download if Content-Length exceeds this."
     )]
+    #[arg(value_name = "SIZE")]
     pub max_filesize: u64,
 
     #[arg(
@@ -90,12 +99,15 @@ pub struct Args {
         short = 'c',
         help = "Verify checksum (auto-detect type by length)"
     )]
+    #[arg(value_name = "HASH")]
     pub checksum: Option<String>,
 
     #[arg(long = "proxy", short = 'x', help = "HTTP/HTTPS proxy")]
+    #[arg(value_name = "URL")]
     pub proxy: Option<String>,
 
     #[arg(long = "mirror", short = 'm', help = "Mirror URLs for failover")]
+    #[arg(value_name = "URL")]
     pub mirror: Vec<String>,
 
     #[arg(
@@ -103,6 +115,7 @@ pub struct Args {
         short = 'b',
         help = "Bandwidth schedule (e.g. '08:00,500KB 18:00,2MB')"
     )]
+    #[arg(value_name = "SCHEDULE")]
     pub bwlimit: Option<String>,
 
     #[arg(
@@ -131,6 +144,7 @@ pub struct Args {
         short = 'M',
         help = "Metalink (.meta4) file — extracts mirrors, checksums, and filename"
     )]
+    #[arg(value_name = "FILE")]
     pub metalink: Option<String>,
 
     #[arg(
@@ -138,6 +152,7 @@ pub struct Args {
         default_value = "5",
         help = "Max retry attempts per connection"
     )]
+    #[arg(value_name = "COUNT")]
     pub retry: u32,
 
     #[arg(
@@ -145,6 +160,7 @@ pub struct Args {
         default_value = "500",
         help = "Base retry wait in milliseconds (doubles each attempt)"
     )]
+    #[arg(value_name = "MS")]
     pub retry_wait: u64,
 
     #[arg(
@@ -152,6 +168,7 @@ pub struct Args {
         default_value = "30",
         help = "Connection timeout in seconds"
     )]
+    #[arg(value_name = "SECONDS")]
     pub connect_timeout: u64,
 
     #[arg(
@@ -159,6 +176,7 @@ pub struct Args {
         default_value = "300",
         help = "Maximum total transfer time in seconds"
     )]
+    #[arg(value_name = "SECONDS")]
     pub max_time: u64,
 
     #[arg(
@@ -166,6 +184,7 @@ pub struct Args {
         default_value = "0",
         help = "Low speed limit in bytes/sec (abort if below this, 0 = disabled)"
     )]
+    #[arg(value_name = "BYTES/SEC")]
     pub low_speed_limit: u64,
 
     #[arg(
@@ -173,6 +192,7 @@ pub struct Args {
         default_value = "30",
         help = "Time in seconds to wait before aborting a slow connection"
     )]
+    #[arg(value_name = "SECONDS")]
     pub low_speed_time: u64,
 
     #[arg(
@@ -180,6 +200,7 @@ pub struct Args {
         default_value = "5",
         help = "Control file save interval in seconds"
     )]
+    #[arg(value_name = "SECONDS")]
     pub save_interval: u64,
 
     #[arg(
@@ -187,6 +208,7 @@ pub struct Args {
         short = 'F',
         help = "Read URLs from file (one per line, # for comments)"
     )]
+    #[arg(value_name = "FILE")]
     pub input_file: Option<String>,
 
     #[arg(
@@ -256,6 +278,7 @@ pub struct Args {
         short = 'T',
         help = "Send FILE as the request body (PUT/POST)"
     )]
+    #[arg(value_name = "FILE")]
     pub upload_file: Option<String>,
 
     #[arg(
@@ -273,9 +296,11 @@ pub struct Args {
         require_equals = true,
         help = "Pipe output mode: 'raw' (default, no value), 'sh', 'run', 'bash', 'python', 'node', 'tar', 'app', 'install'"
     )]
+    #[arg(value_name = "MODE")]
     pub pipe: Option<String>,
 
     #[arg(long = "user-agent", short = 'A', help = "Custom User-Agent header")]
+    #[arg(value_name = "TEXT")]
     pub user_agent: Option<String>,
 
     #[arg(
@@ -304,7 +329,7 @@ pub struct Args {
 
     #[arg(
         long = "end-game",
-        help = "Enable end-game mode (all connections race for last blocks)"
+        help = "Enable end-game mode: race for last blocks (enabled by default)"
     )]
     pub end_game: bool,
     #[arg(
@@ -316,7 +341,7 @@ pub struct Args {
 
     #[arg(
         long = "throttle-reprobe",
-        help = "Enable throttling re-probe (restart download if speed drops too low)"
+        help = "Enable throttling re-probe on speed drops (enabled by default)"
     )]
     pub throttle_reprobe: bool,
     #[arg(
@@ -329,7 +354,7 @@ pub struct Args {
     #[arg(
         long = "content-disposition",
         short = 'C',
-        help = "Use server-provided filename from Content-Disposition"
+        help = "Use server-provided filename from Content-Disposition (enabled by default)"
     )]
     pub content_disposition: bool,
 
@@ -344,6 +369,7 @@ pub struct Args {
         short = 'L',
         help = "Load cookies from Netscape-format cookie file"
     )]
+    #[arg(value_name = "FILE")]
     pub load_cookies: Option<String>,
 
     #[arg(
@@ -351,6 +377,7 @@ pub struct Args {
         short = 's',
         help = "Save cookies to file after download"
     )]
+    #[arg(value_name = "FILE")]
     pub save_cookies: Option<String>,
 
     #[arg(
@@ -370,33 +397,43 @@ pub struct Args {
         long = "cert",
         help = "TLS client certificate (PEM file, may include private key)"
     )]
+    #[arg(value_name = "FILE")]
     pub cert: Option<String>,
 
     #[arg(
         long = "cert-key",
         help = "TLS client certificate private key (PEM file, required if cert does not include the key)"
     )]
+    #[arg(value_name = "FILE")]
     pub cert_key: Option<String>,
 
     #[arg(long = "log", short = 'l', help = "Log to file instead of stderr")]
+    #[arg(value_name = "FILE")]
     pub log: Option<String>,
 
     #[arg(
         long = "on-download-complete",
         help = "Command to run when download completes ({} = file path)"
     )]
+    #[arg(value_name = "COMMAND")]
     pub on_download_complete: Option<String>,
 
     #[arg(
         long = "on-download-error",
         help = "Command to run when download fails ({} = file path)"
     )]
+    #[arg(value_name = "COMMAND")]
     pub on_download_error: Option<String>,
 }
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    #[command(about = "List and control daemon download tasks")]
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
     #[command(name = "daemon", about = "Manage the download daemon", alias = "d")]
     Daemon(DaemonArgs),
 
@@ -419,12 +456,18 @@ pub enum Commands {
     #[command(
         name = "list",
         about = "List all downloads (daemon)",
+        hide = true,
         alias = "ls",
         alias = "tasks"
     )]
     List,
 
-    #[command(name = "pause", about = "Pause a download (daemon)", alias = "p")]
+    #[command(
+        name = "pause",
+        about = "Pause a download (daemon)",
+        alias = "p",
+        hide = true
+    )]
     Pause {
         #[arg(help = "Task ID to pause")]
         id: u64,
@@ -433,6 +476,7 @@ pub enum Commands {
     #[command(
         name = "resume",
         about = "Resume a paused download (daemon)",
+        hide = true,
         alias = "unpause"
     )]
     Resume {
@@ -443,6 +487,7 @@ pub enum Commands {
     #[command(
         name = "remove",
         about = "Remove a download (daemon)",
+        hide = true,
         alias = "rm",
         alias = "delete"
     )]
@@ -496,7 +541,7 @@ pub enum Commands {
             short = 'r',
             value_parser = parse_bandwidth,
             default_value = "0",
-            help = "Max download rate (500KB, 2MB, 1.5GB, 0 = unlimited)"
+            help = "Limit download speed (e.g. 2MB; 0 = unlimited)"
         )]
         max_download_rate: u64,
 
@@ -571,7 +616,7 @@ pub enum Commands {
 
         #[arg(
             long = "end-game",
-            help = "Enable end-game mode (all connections race for last blocks)"
+            help = "Enable end-game mode: race for last blocks (enabled by default)"
         )]
         end_game: bool,
         #[arg(
@@ -583,7 +628,7 @@ pub enum Commands {
 
         #[arg(
             long = "throttle-reprobe",
-            help = "Enable throttling re-probe (restart download if speed drops too low)"
+            help = "Enable throttling re-probe on speed drops (enabled by default)"
         )]
         throttle_reprobe: bool,
         #[arg(
@@ -616,14 +661,14 @@ pub enum Commands {
         #[arg(
             long = "max-concurrent",
             default_value = "3",
-            help = "Max concurrent downloads in the batch (default: 3, 0 = unlimited)"
+            help = "Max concurrent downloads in the batch (0 = unlimited)"
         )]
         max_concurrent: usize,
 
         #[arg(
             long = "content-disposition",
             short = 'C',
-            help = "Use server-provided filename from Content-Disposition"
+            help = "Use server-provided filename from Content-Disposition (enabled by default)"
         )]
         content_disposition: bool,
 
@@ -656,10 +701,31 @@ pub enum Commands {
 
     #[command(
         name = "extension",
-        about = "Install/remove the browser-extension native host",
+        about = "Manage browser-extension integration",
         alias = "ext"
     )]
     Extension(ExtensionArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TaskAction {
+    #[command(about = "List daemon download tasks", alias = "ls")]
+    List,
+    #[command(about = "Pause a task", alias = "p")]
+    Pause {
+        #[arg(help = "Task ID to pause")]
+        id: u64,
+    },
+    #[command(about = "Resume a paused task", alias = "unpause")]
+    Resume {
+        #[arg(help = "Task ID to resume")]
+        id: u64,
+    },
+    #[command(about="Remove a task and delete its download and resume files", aliases=["rm","delete"])]
+    Remove {
+        #[arg(help = "Task ID to remove")]
+        id: u64,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -751,7 +817,7 @@ pub enum ScheduleAction {
             short = 'r',
             value_parser = parse_bandwidth,
             default_value = "0",
-            help = "Max download rate (500KB, 2MB, 1.5GB, 0 = unlimited)"
+            help = "Limit download speed (e.g. 2MB; 0 = unlimited)"
         )]
         max_download_rate: u64,
 
@@ -935,5 +1001,48 @@ mod curl_compat_tests {
         assert!(parse(&["-G", "-d", "x=1"]).get);
         assert!(parse(&["-I"]).head);
         assert!(parse(&["--head"]).head);
+    }
+}
+
+#[cfg(test)]
+mod task_interface_tests {
+    use super::*;
+    #[test]
+    fn task_group_and_legacy_aliases_preserve_actions_and_ids() {
+        for (verb, aliases) in [
+            ("list", vec!["list", "ls", "tasks"]),
+            ("pause", vec!["pause", "p"]),
+            ("resume", vec!["resume", "unpause"]),
+            ("remove", vec!["remove", "rm", "delete"]),
+        ] {
+            for grouped in [false, true] {
+                let names = if grouped { vec![verb] } else { aliases.clone() };
+                for name in names {
+                    let mut argv = vec!["zing"];
+                    if grouped {
+                        argv.push("task");
+                    }
+                    argv.push(name);
+                    if verb != "list" {
+                        argv.push("42");
+                    }
+                    let args = Args::try_parse_from(argv).unwrap();
+                    let actual = match args.command.unwrap() {
+                        Commands::Task { action } => match action {
+                            TaskAction::List => ("list", 0),
+                            TaskAction::Pause { id } => ("pause", id),
+                            TaskAction::Resume { id } => ("resume", id),
+                            TaskAction::Remove { id } => ("remove", id),
+                        },
+                        Commands::List => ("list", 0),
+                        Commands::Pause { id } => ("pause", id),
+                        Commands::Resume { id } => ("resume", id),
+                        Commands::Remove { id } => ("remove", id),
+                        _ => panic!("wrong command"),
+                    };
+                    assert_eq!(actual, (verb, if verb == "list" { 0 } else { 42 }));
+                }
+            }
+        }
     }
 }

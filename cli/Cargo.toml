@@ -8,7 +8,7 @@ eula = "wix/License.rtf"
 name = "zing"
 version.workspace = true
 edition = "2021"
-description = "A modern HTTP downloader with segmented concurrent downloads"
+description = "A modern download manager with adaptive connection tuning, resumable transfers, and background scheduling."
 authors = ["Tharuk Renuja"]
 license = "AGPL-3.0"
 
@@ -41,7 +41,7 @@ path = "src/main.rs"
 
 [dependencies]
 zing-core = { path = "../core" }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "wrap_help"] }
 clap_complete = "4"
 dirs = "6"
 indicatif = "0.18"

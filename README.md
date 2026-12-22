@@ -2,7 +2,7 @@
 
 > **Beta:** zing is still in active development.
 
-A modern, cross-platform HTTP downloader with segmented concurrent downloads, adaptive connection management, server probing, and an interactive terminal UI.
+A modern download manager with adaptive connection tuning, resumable transfers, and background scheduling.
 
 ```
 zing https://example.com/file.zip
@@ -12,6 +12,7 @@ zing https://example.com/file.zip
 
 - [zing](#zing)
   - [Contents](#contents)
+  - [Command help](#command-help)
   - [How it works](#how-it-works)
   - [Install](#install)
       - [Install script (Linux/macOS)](#install-script-linuxmacos)
@@ -35,6 +36,27 @@ zing https://example.com/file.zip
   - [Comparison](#comparison)
   - [Architecture](#architecture)
   - [Design](#design)
+
+## Command help
+
+`zing --help` and `zing -h` show a concise overview and common options. Use
+`zing --help all` for every option, or a topic: `download`, `http`, `auth`,
+`connection`, `tls`, `output`, or `advanced`. `zing --help topics` lists the topics.
+Command-specific help stays available, for example `zing task --help`,
+`zing task remove --help`, and `zing schedule --help`.
+
+Daemon task controls use the singular `task` group:
+
+```sh
+zing task list
+zing task pause 1
+zing task resume 1
+zing task remove 1
+```
+
+`task remove` deletes the task's download and resume files. The existing root
+commands (`list`, `pause`, `resume`, `remove`) and their aliases remain accepted
+for compatibility. Existing download flags and their meanings are unchanged.
 
 ## How it works
 
@@ -252,10 +274,10 @@ zing daemon restart
 zing daemon status   # Unix only (systemd)
 
 # Manage tasks
-zing list
-zing pause <id>
-zing resume <id>
-zing remove <id>
+zing task list
+zing task pause <id>
+zing task resume <id>
+zing task remove <id>
 
 # Install systemd service (Unix only)
 zing daemon install
@@ -301,7 +323,7 @@ zing https://example.com/large-file.zip
 For daemon-managed downloads:
 
 ```
-zing resume <id>
+zing task resume <id>
 ```
 
 </details>

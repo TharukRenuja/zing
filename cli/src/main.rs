@@ -5,6 +5,7 @@ mod args;
 mod config;
 mod daemon_client;
 mod extension;
+mod help;
 mod native_host;
 mod options;
 mod progress;
@@ -14,9 +15,9 @@ mod update;
 
 use args::{
     Args, Commands, ConfigAction, DaemonAction, ExtensionAction, ProgressType, ScheduleAction,
+    TaskAction,
 };
 use base64::Engine;
-use clap::CommandFactory;
 use clap::FromArgMatches;
 #[cfg(test)]
 use clap::Parser;
@@ -933,8 +934,12 @@ fn main() -> Result<()> {
         return native_host::run().map_err(|e| color_eyre::eyre::eyre!(e));
     }
 
-    let matches = Args::command().get_matches();
+    let matches = help::command().get_matches();
     let mut args = Args::from_arg_matches(&matches)?;
+    if let Some(topic) = args.help.as_deref() {
+        print!("{}", help::render(topic));
+        return Ok(());
+    }
     options::apply_config(&mut args, &matches, &Config::load(None))?;
 
     // -v stands in for curl's verbose flag. zing's tracing is far more detailed
@@ -1081,47 +1086,13 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
         Some(Commands::Config(ref conf)) => {
             return run_config(conf).await;
         }
-        Some(Commands::List) => {
-            return run_list().await;
-        }
-        Some(Commands::Pause { id: _id }) => {
-            match daemon_client::send_request("zing.pause", Some(serde_json::json!({ "id": _id })))
-                .await
-            {
-                Ok(resp) => {
-                    let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-                    tracing::info!("Task {_id}: {status}");
-                }
-                Err(e) => tracing::error!("Failed to pause task {_id}: {e}"),
-            }
-            return Ok(());
-        }
-        Some(Commands::Resume { id: _id }) => {
-            match daemon_client::send_request("zing.resume", Some(serde_json::json!({ "id": _id })))
-                .await
-            {
-                Ok(resp) => {
-                    let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-                    tracing::info!("Task {_id}: {status}");
-                }
-                Err(e) => tracing::error!("Failed to resume task {_id}: {e}"),
-            }
-            return Ok(());
-        }
-        Some(Commands::Remove { id: _id }) => {
-            match daemon_client::send_request("zing.remove", Some(serde_json::json!({ "id": _id })))
-                .await
-            {
-                Ok(resp) => {
-                    let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-                    tracing::info!("Task {_id}: {status}");
-                }
-                Err(e) => tracing::error!("Failed to remove task {_id}: {e}"),
-            }
-            return Ok(());
-        }
+        Some(Commands::Task { action }) => return run_task(action).await,
+        Some(Commands::List) => return run_task(TaskAction::List).await,
+        Some(Commands::Pause { id }) => return run_task(TaskAction::Pause { id }).await,
+        Some(Commands::Resume { id }) => return run_task(TaskAction::Resume { id }).await,
+        Some(Commands::Remove { id }) => return run_task(TaskAction::Remove { id }).await,
         Some(Commands::Completions { shell }) => {
-            let mut cmd = Args::command();
+            let mut cmd = help::command();
             generate(shell, &mut cmd, "zing", &mut std::io::stdout());
             return Ok(());
         }
@@ -3182,6 +3153,28 @@ async fn run_config_edit() -> Result<()> {
         println!("File: {}", config_path().display());
     }
 
+    Ok(())
+}
+
+async fn run_task(action: TaskAction) -> Result<()> {
+    let (verb, id) = match action {
+        TaskAction::List => return run_list().await,
+        TaskAction::Pause { id } => ("pause", id),
+        TaskAction::Resume { id } => ("resume", id),
+        TaskAction::Remove { id } => ("remove", id),
+    };
+    match daemon_client::send_request(&format!("zing.{verb}"), Some(serde_json::json!({"id":id})))
+        .await
+    {
+        Ok(response) => {
+            let status = response
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            tracing::info!("Task {id}: {status}");
+        }
+        Err(error) => tracing::error!("Failed to {verb} task {id}: {error}"),
+    }
     Ok(())
 }
 
