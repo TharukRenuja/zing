@@ -16,7 +16,7 @@ pub(crate) fn parse_bandwidth(s: &str) -> Result<u64, String> {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "zing", version, about = "A modern download manager with adaptive connection tuning, resumable transfers, and background scheduling.", long_about = None, disable_help_subcommand = true, disable_help_flag = true)]
+#[command(name = "zing", version, about = "A modern HTTP download manager and client with segmented concurrent downloads, adaptive connections, and intelligent server probing.", long_about = None, disable_help_subcommand = true, disable_help_flag = true)]
 pub struct Args {
     #[command(subcommand)]
     pub command: Option<Commands>,

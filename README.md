@@ -2,7 +2,7 @@
 
 > **Beta:** zing is still in active development.
 
-A modern download manager with adaptive connection tuning, resumable transfers, and background scheduling.
+A modern HTTP download manager and client with segmented concurrent downloads, adaptive connections, and intelligent server probing.
 
 ```
 zing https://example.com/file.zip

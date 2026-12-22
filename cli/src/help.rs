@@ -229,6 +229,31 @@ pub fn render(topic: &str) -> String {
             text.push_str("\nPlain URLs download to disk. Method/body flags print the response unless -o or -W selects a file destination.\nExamples:\n  zing -I https://example.com\n  zing -X POST -d 'name=zing' https://example.com\n");
         }
     }
+    use std::io::IsTerminal;
+    if std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").as_deref() != Ok("dumb")
+    {
+        text = text
+            .split_inclusive('\n')
+            .map(|line| {
+                let heading = line.trim_end_matches('\n');
+                if !heading.is_empty()
+                    && heading.chars().any(|c| c.is_ascii_uppercase())
+                    && heading
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || matches!(c, ' ' | ':'))
+                {
+                    format!(
+                        "\x1b[1m{heading}\x1b[0m{}",
+                        if line.ends_with('\n') { "\n" } else { "" }
+                    )
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
+    }
     text
 }
 

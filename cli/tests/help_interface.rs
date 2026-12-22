@@ -31,7 +31,9 @@ fn overview_is_concise_and_identical_for_both_help_flags() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .contains("adaptive connection tuning, resumable transfers, and background scheduling"));
+        .contains(
+            "segmented concurrent downloads, adaptive connections, and intelligent server probing"
+        ));
     assert!(text.contains("<URL>..."));
     assert_eq!(text.matches("COMMANDS").count(), 1);
     assert!(!text.contains("Commands:"));
