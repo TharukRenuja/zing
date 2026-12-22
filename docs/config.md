@@ -28,10 +28,14 @@ share the same configuration.
 |-----|------|---------|-------------|
 | `download_dir` | string | `~/Downloads` | Default download directory. Supports `~`. |
 | `prompt_location` | bool | `false` | Ask for download location before each download |
-| `update_check_interval_days` | u64 | `7` | Days between automatic update checks (`0` = disabled) |
+| `update_check_interval_days` | u64 or null | `7` | Days between automatic update checks (`0` = always check, `null` = disabled) |
 | `max_concurrent_downloads` | usize | `3` | Max parallel downloads in the daemon (`0` = unlimited) |
 | `end_game` | bool | `true` | Default end-game mode for new downloads |
 | `throttle_reprobe` | bool | `true` | Default throttle re-probe for new downloads |
+| `auto.max_connections` | usize | `8` | Connection cap in automatic mode, when no explicit `-N` is given |
+| `auto.single_connection_below_mib` | u64 | `200` | Files below this size in MiB use a single connection in automatic mode |
+| `auto.discard_probe_when_rate_limited` | bool | `true` | Ignore the unthrottled probe speed estimate when a download rate limit is active |
+| `retry_after_max_seconds` | u64 | `300` | Maximum server-requested `Retry-After` wait to honor |
 
 ## Config commands
 
