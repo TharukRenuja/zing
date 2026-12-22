@@ -57,8 +57,10 @@ pub async fn handle_request(
         "zing.tellStatus" => handle_tell_status(req.params, manager).await,
         "zing.pause" => handle_pause(req.params, manager).await,
         "zing.resume" => handle_resume(req.params, manager).await,
-        "zing.stop" => handle_stop(req.params, manager).await,
-        "zing.remove" => handle_remove(req.params, manager).await,
+        "zing.stop" => handle_stop(req.params, manager, false).await,
+        "zing.halt" => handle_stop(req.params, manager, true).await,
+        "zing.remove" => handle_remove(req.params, manager, false).await,
+        "zing.forget" => handle_remove(req.params, manager, true).await,
         "zing.version" => RpcResponse {
             id: req.id,
             result: Some(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") })),
@@ -574,12 +576,21 @@ async fn handle_resume(params: Option<Value>, manager: &TaskManager) -> RpcRespo
     }
 }
 
-async fn handle_stop(params: Option<Value>, manager: &TaskManager) -> RpcResponse {
+async fn handle_stop(
+    params: Option<Value>,
+    manager: &TaskManager,
+    keep_files: bool,
+) -> RpcResponse {
     let id = params
         .and_then(|v| v.get("id").and_then(|id| id.as_u64()))
         .unwrap_or(0);
 
-    match manager.stop_task(id).await {
+    let result = if keep_files {
+        manager.halt_task(id).await
+    } else {
+        manager.stop_task(id).await
+    };
+    match result {
         Ok(()) => RpcResponse {
             id: None,
             result: Some(serde_json::json!({ "id": id, "status": "stopped" })),
@@ -596,15 +607,26 @@ async fn handle_stop(params: Option<Value>, manager: &TaskManager) -> RpcRespons
     }
 }
 
-async fn handle_remove(params: Option<Value>, manager: &TaskManager) -> RpcResponse {
+async fn handle_remove(
+    params: Option<Value>,
+    manager: &TaskManager,
+    keep_files: bool,
+) -> RpcResponse {
     let id = params
         .and_then(|v| v.get("id").and_then(|id| id.as_u64()))
         .unwrap_or(0);
 
-    match manager.remove_task(id).await {
+    let result = if keep_files {
+        manager.forget_task(id).await
+    } else {
+        manager.remove_task(id).await
+    };
+    match result {
         Ok(()) => RpcResponse {
             id: None,
-            result: Some(serde_json::json!({ "id": id, "status": "removed" })),
+            result: Some(
+                serde_json::json!({ "id": id, "status": "removed", "kept_files": keep_files }),
+            ),
             error: None,
         },
         Err(e) => RpcResponse {
@@ -1316,6 +1338,23 @@ mod tests {
 
         let task = mgr.get_task(id).await;
         assert!(task.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_halt_dispatch_is_distinct_from_an_unknown_method() {
+        let (mgr, stx) = test_setup();
+        let request = make_req("zing.halt", Some(json!({"id": 99999})));
+        let response = handle_request(request, TEST_TOKEN, &mgr, &stx).await;
+        assert_eq!(response.error.unwrap().code, -32000);
+    }
+
+    #[tokio::test]
+    async fn test_forget_dispatch_preserves_file_semantics() {
+        let (mgr, stx) = test_setup();
+        let request = make_req("zing.forget", Some(json!({"id": 99999})));
+        let response = handle_request(request, TEST_TOKEN, &mgr, &stx).await;
+        assert!(response.error.is_none());
+        assert_eq!(response.result.unwrap()["kept_files"], true);
     }
 
     #[tokio::test]

@@ -927,6 +927,15 @@ impl TaskManager {
     }
 
     pub async fn stop_task(&self, id: TaskId) -> Result<(), String> {
+        self.stop_task_with_files(id, true).await
+    }
+
+    /// Stop the transfer while retaining its partial file and resume state.
+    pub async fn halt_task(&self, id: TaskId) -> Result<(), String> {
+        self.stop_task_with_files(id, false).await
+    }
+
+    async fn stop_task_with_files(&self, id: TaskId, delete_files: bool) -> Result<(), String> {
         // Signal the core task to stop (sets done=true, connections exit)
         {
             let dl_tasks = self.download_tasks.lock().await;
@@ -935,8 +944,9 @@ impl TaskManager {
             }
         }
 
-        // Delete control file and downloaded file
-        {
+        // Legacy stop deletes files; the TUI's halt operation retains them
+        // while allowing the worker to finish flushing partial data.
+        if delete_files {
             let tasks = self.tasks.lock().await;
             if let Some(t) = tasks.get(&id) {
                 let control_path = ControlFile::control_path(std::path::Path::new(&t.filename));
@@ -967,6 +977,15 @@ impl TaskManager {
     }
 
     pub async fn remove_task(&self, id: TaskId) -> Result<(), String> {
+        self.remove_task_record(id, true).await
+    }
+
+    /// Stop and forget a task without deleting downloaded data or resume state.
+    pub async fn forget_task(&self, id: TaskId) -> Result<(), String> {
+        self.remove_task_record(id, false).await
+    }
+
+    async fn remove_task_record(&self, id: TaskId, delete_files: bool) -> Result<(), String> {
         // Signal the core task to stop (sets done=true, connections exit)
         {
             let dl_tasks = self.download_tasks.lock().await;
@@ -975,8 +994,8 @@ impl TaskManager {
             }
         }
 
-        // Delete control file and downloaded file
-        {
+        // Forgetting a record must not remove downloaded or resumable data.
+        if delete_files {
             let tasks = self.tasks.lock().await;
             if let Some(t) = tasks.get(&id) {
                 let control_path = ControlFile::control_path(std::path::Path::new(&t.filename));
@@ -998,6 +1017,8 @@ impl TaskManager {
             let mut tasks = self.tasks.lock().await;
             tasks.remove(&id);
         }
+        // Dropping a JoinHandle detaches it; the stopped worker still flushes.
+        self.worker_handles.lock().await.remove(&id);
         self.save_session().await;
         Ok(())
     }
@@ -1596,6 +1617,66 @@ mod tests {
             let meta = tokio::fs::metadata(&mgr.session_path).await.unwrap();
             let mode = meta.permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "session.json must be 0600, found {:o}", mode);
+        }
+    }
+    #[tokio::test]
+    async fn tui_actions_retain_files_and_explicit_deletion_keeps_its_behavior() {
+        for operation in ["forget", "remove", "halt", "stop"] {
+            let keep_files = matches!(operation, "forget" | "halt");
+            let dir = tempfile::tempdir().unwrap();
+            let output = dir.path().join("download.bin");
+            let control = ControlFile::control_path(&output);
+            std::fs::write(&output, b"partial download").unwrap();
+            std::fs::write(&control, b"resume state").unwrap();
+            let mut mgr = TaskManager::new();
+            mgr.session_path = dir.path().join("session.json");
+            let id = mgr
+                .add_task(
+                    "https://example.com/file",
+                    output.to_str().unwrap(),
+                    false,
+                    Some(1),
+                    false,
+                    0,
+                    None,
+                    vec![],
+                    None,
+                    vec![],
+                    0,
+                    None,
+                    0,
+                    30,
+                    5,
+                    None,
+                    None,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    &Default::default(),
+                )
+                .await;
+            match operation {
+                "forget" => mgr.forget_task(id).await.unwrap(),
+                "remove" => mgr.remove_task(id).await.unwrap(),
+                "halt" => mgr.halt_task(id).await.unwrap(),
+                "stop" => mgr.stop_task(id).await.unwrap(),
+                _ => unreachable!(),
+            }
+            if matches!(operation, "halt" | "stop") {
+                assert_eq!(mgr.get_task(id).await.unwrap().status, TaskStatus::Stopped);
+            } else {
+                assert!(mgr.get_task(id).await.is_none());
+            }
+            if keep_files {
+                assert_eq!(std::fs::read(&output).unwrap(), b"partial download");
+                assert_eq!(std::fs::read(&control).unwrap(), b"resume state");
+            } else {
+                assert!(!output.exists());
+                assert!(!control.exists());
+            }
         }
     }
 }

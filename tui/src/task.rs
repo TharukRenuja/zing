@@ -35,9 +35,14 @@ pub trait TaskControl: Send + Sync {
     fn pause(&self);
     fn resume(&self);
     fn stop(&self);
+    /// Stop and forget the task, retaining downloaded data and resume files.
     fn remove(&self);
     fn is_paused(&self) -> bool;
     fn ui_status(&self) -> TaskUiStatus;
+
+    fn failure_reason(&self) -> Option<String> {
+        None
+    }
 }
 
 /// In-process task driven by the TUI's own runtime.
@@ -52,6 +57,7 @@ struct EntryFlags {
     finished: std::sync::atomic::AtomicBool,
     ok: std::sync::atomic::AtomicBool,
     stopped: std::sync::atomic::AtomicBool,
+    error: std::sync::Mutex<Option<String>>,
 }
 
 impl LocalTask {
@@ -92,8 +98,12 @@ impl TaskControl for LocalTask {
             };
             flags.started.store(true, Ordering::Release);
             let res = task.run_with_shutdown(shutdown).await;
-            flags.finished.store(true, Ordering::Release);
+            if let Err(error) = &res {
+                *flags.error.lock().unwrap() = Some(format!("{error:#}"));
+                tracing::error!(%error, "Download failed");
+            }
             flags.ok.store(res.is_ok(), Ordering::Release);
+            flags.finished.store(true, Ordering::Release);
         }))
     }
 
@@ -119,19 +129,23 @@ impl TaskControl for LocalTask {
     }
 
     fn remove(&self) {
-        self.task.stop();
+        self.stop();
     }
 
     fn is_paused(&self) -> bool {
         self.task.is_paused()
     }
 
+    fn failure_reason(&self) -> Option<String> {
+        self.flags.error.lock().unwrap().clone()
+    }
+
     fn ui_status(&self) -> TaskUiStatus {
         use std::sync::atomic::Ordering;
+        if self.flags.stopped.load(Ordering::Acquire) {
+            return TaskUiStatus::Stopped;
+        }
         if self.flags.finished.load(Ordering::Acquire) {
-            if self.flags.stopped.load(Ordering::Acquire) {
-                return TaskUiStatus::Stopped;
-            }
             return if self.flags.ok.load(Ordering::Acquire) {
                 TaskUiStatus::Done
             } else {

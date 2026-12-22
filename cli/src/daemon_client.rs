@@ -1,6 +1,6 @@
 use serde_json::Value;
 #[cfg(feature = "tui")]
-pub use zing_core::rpc::{add_uri, pause_task, remove_task, resume_task, stop_task, tell_status};
+pub use zing_core::rpc::{add_uri, forget_task, halt_task, pause_task, resume_task, tell_status};
 pub use zing_core::rpc::{daemon_is_running, daemon_version, send_request, set_max_concurrent};
 
 /// Drive the shared bar display from daemon events.

@@ -187,8 +187,13 @@ impl TaskControl for RemoteTask {
     fn stop(&self) {
         let id = self.id;
         tokio::spawn(async move {
-            if let Err(e) = daemon_client::stop_task(id).await {
-                tracing::warn!("stop RPC failed for task {id}: {e}");
+            if let Err(e) = daemon_client::halt_task(id).await {
+                // Old daemons do not support non-destructive stop. Pausing is
+                // safe; falling back to zing.stop would delete partial data.
+                let _ = daemon_client::pause_task(id).await;
+                tracing::warn!(
+                    "Could not stop task {id} while retaining its files; pause requested: {e}"
+                );
             }
         });
     }
@@ -196,14 +201,32 @@ impl TaskControl for RemoteTask {
     fn remove(&self) {
         let id = self.id;
         tokio::spawn(async move {
-            if let Err(e) = daemon_client::remove_task(id).await {
-                tracing::warn!("remove RPC failed for task {id}: {e}");
+            // A separate method is intentional: older daemons must reject
+            // forgetting instead of interpreting it as destructive removal.
+            if let Err(e) = daemon_client::forget_task(id).await {
+                let _ = daemon_client::pause_task(id).await;
+                tracing::warn!("Task {id} could not be forgotten; its record was retained and pause requested: {e}");
             }
         });
     }
 
     fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+
+    fn failure_reason(&self) -> Option<String> {
+        let status = self.last_status.lock().unwrap();
+        if !status.starts_with("Failed") {
+            return None;
+        }
+        // The daemon serializes TaskStatus::Failed(String) using Debug.
+        Some(
+            status
+                .strip_prefix("Failed(")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| serde_json::from_str::<String>(s).ok())
+                .unwrap_or_else(|| status.clone()),
+        )
     }
 
     fn ui_status(&self) -> TaskUiStatus {
@@ -216,5 +239,23 @@ impl TaskControl for RemoteTask {
             s if s.starts_with("Failed") => TaskUiStatus::Failed,
             _ => TaskUiStatus::Downloading,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_failure_exposes_the_daemon_reason() {
+        let task = RemoteTask::with_status(
+            1,
+            "https://example.com/file".into(),
+            "file".into(),
+            r#"Failed("HTTP 503")"#,
+        );
+        assert_eq!(task.failure_reason().as_deref(), Some("HTTP 503"));
+        task.apply_status("Downloading");
+        assert!(task.failure_reason().is_none());
     }
 }

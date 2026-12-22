@@ -124,6 +124,18 @@ pub async fn stop_task(id: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Stop a transfer without deleting its partial data or resume state.
+pub async fn halt_task(id: u64) -> Result<(), String> {
+    send_request("zing.halt", Some(serde_json::json!({ "id": id }))).await?;
+    Ok(())
+}
+
+/// Forget task metadata while retaining downloaded data and resume state.
+pub async fn forget_task(id: u64) -> Result<(), String> {
+    send_request("zing.forget", Some(serde_json::json!({ "id": id }))).await?;
+    Ok(())
+}
+
 pub async fn remove_task(id: u64) -> Result<(), String> {
     send_request("zing.remove", Some(serde_json::json!({ "id": id }))).await?;
     Ok(())

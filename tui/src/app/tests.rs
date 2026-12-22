@@ -1,0 +1,420 @@
+use super::*;
+use ratatui::{backend::TestBackend, Terminal};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use zing_core::segment::manager::ConnectionInfo;
+
+struct Stub {
+    state: Mutex<TaskUiStatus>,
+    snap: Mutex<TaskSnapshot>,
+    removed: AtomicBool,
+    gate: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl Stub {
+    fn new(state: TaskUiStatus, filename: &str) -> Arc<Self> {
+        let task = Arc::new(Self {
+            state: Mutex::new(state),
+            removed: AtomicBool::new(false),
+            gate: None,
+            snap: Mutex::new(TaskSnapshot {
+                url: "https://example.com/file.bin".into(),
+                filename: filename.into(),
+                bytes_downloaded: 4 * 1024 * 1024,
+                total_bytes: 8 * 1024 * 1024,
+                speed: 1024 * 1024,
+                peak_speed: 2 * 1024 * 1024,
+                done: matches!(
+                    state,
+                    TaskUiStatus::Done | TaskUiStatus::Failed | TaskUiStatus::Stopped
+                ),
+                endgame: false,
+                paused: state == TaskUiStatus::Paused,
+                connections: (0..8)
+                    .map(|id| ConnectionInfo {
+                        id,
+                        segment_id: Some(id),
+                        speed_bytes_per_sec: 131072.0,
+                        bytes_downloaded: 524288,
+                        started_at: std::time::Instant::now(),
+                        last_update: std::time::Instant::now(),
+                        addr: format!("203.0.113.{}", id + 1),
+                    })
+                    .collect(),
+                completed_blocks: 64,
+                total_blocks: 128,
+            }),
+        });
+        {
+            let mut snap = task.snap.lock().unwrap();
+            if state != TaskUiStatus::Downloading {
+                snap.speed = 0;
+            }
+            if state == TaskUiStatus::Queued {
+                snap.bytes_downloaded = 0;
+                snap.total_bytes = 0;
+                snap.completed_blocks = 0;
+                snap.total_blocks = 0;
+                snap.connections.clear();
+            } else if state == TaskUiStatus::Done {
+                snap.bytes_downloaded = snap.total_bytes;
+                snap.completed_blocks = snap.total_blocks;
+                snap.connections.clear();
+            }
+        }
+        task
+    }
+}
+impl TaskControl for Stub {
+    fn start(
+        &self,
+        _: broadcast::Receiver<()>,
+        _: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        None
+    }
+    fn snapshot(&self) -> Pin<Box<dyn Future<Output = TaskSnapshot> + Send + '_>> {
+        Box::pin(async move {
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            self.snap.lock().unwrap().clone()
+        })
+    }
+    fn pause(&self) {
+        *self.state.lock().unwrap() = TaskUiStatus::Paused;
+    }
+    fn resume(&self) {
+        *self.state.lock().unwrap() = TaskUiStatus::Downloading;
+    }
+    fn stop(&self) {
+        *self.state.lock().unwrap() = TaskUiStatus::Stopped;
+    }
+    fn remove(&self) {
+        self.removed.store(true, Ordering::Release);
+        self.stop();
+    }
+    fn failure_reason(&self) -> Option<String> {
+        (self.ui_status() == TaskUiStatus::Failed).then(|| "HTTP 503: server unavailable".into())
+    }
+
+    fn is_paused(&self) -> bool {
+        self.ui_status() == TaskUiStatus::Paused
+    }
+    fn ui_status(&self) -> TaskUiStatus {
+        *self.state.lock().unwrap()
+    }
+}
+
+fn app(tasks: &[Arc<Stub>]) -> TuiApp {
+    let mut app = TuiApp::new(crate::TuiOptions {
+        tasks: tasks
+            .iter()
+            .map(|t| t.clone() as Arc<dyn TaskControl>)
+            .collect(),
+        logs: LogBuffer::new(20),
+        max_concurrent: 3,
+        factory: None,
+    });
+    for (entry, task) in app.entries.iter_mut().zip(tasks) {
+        entry.snapshot = Some(task.snap.lock().unwrap().clone());
+    }
+    app
+}
+
+fn capture(app: &TuiApp, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|f| {
+            widgets::render_unified(
+                f,
+                f.area(),
+                &app.entries,
+                app.selected,
+                &app.logs.lines(),
+                &app.view(),
+            );
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect()
+}
+
+async fn settle(app: &mut TuiApp, predicate: impl Fn(&TuiApp) -> bool) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            app.refresh().await;
+            if predicate(app) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("background update did not finish");
+}
+
+#[test]
+fn task_navigation_and_technical_details_survive_all_supported_sizes() {
+    let mut app = app(&[
+        Stub::new(TaskUiStatus::Downloading, "active.iso"),
+        Stub::new(TaskUiStatus::Paused, "paused.zip"),
+        Stub::new(TaskUiStatus::Queued, "queued.pdf"),
+    ]);
+    for (width, height) in [(40, 20), (80, 24), (120, 36)] {
+        for input in [false, true] {
+            app.input = if input {
+                InputMode::AddUrl {
+                    buffer: "https://example.com/new.zip".into(),
+                    error: None,
+                }
+            } else {
+                InputMode::None
+            };
+            let screen = capture(&app, width, height);
+            if let Some(dir) = std::env::var_os("ZING_TUI_CAPTURE_DIR") {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{width}x{height}-input-{input}.txt")),
+                    &screen,
+                )
+                .unwrap();
+            }
+            assert!(screen.contains("Connections"), "{width}x{height}\n{screen}");
+            assert!(screen.contains("203.0.113.1"), "{screen}");
+            assert!(screen.contains("Downloads"), "{screen}");
+            assert!(screen.contains("paused.zip"), "{screen}");
+            assert!(screen.contains("queued.pdf"), "{screen}");
+            assert!(screen.contains("Peak"), "{screen}");
+            assert!(screen.contains("Blocks"), "{screen}");
+        }
+    }
+}
+
+#[test]
+fn speed_is_immediately_left_of_eta_and_right_aligned() {
+    let app = app(&[Stub::new(TaskUiStatus::Downloading, "active.iso")]);
+    for (width, height) in [(40, 20), (80, 24), (120, 36)] {
+        let screen = capture(&app, width, height);
+        let line = screen.lines().find(|l| l.contains("ETA 4s")).unwrap();
+        assert!(line.trim_end().ends_with("1.0 MB/s  ETA 4s"), "{line}");
+        assert!(
+            line.find("1.0 MB/s").unwrap() >= width as usize - 25,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn failed_unknown_size_is_not_success_or_full_progress() {
+    let failed = Stub::new(TaskUiStatus::Failed, "failed.bin");
+    {
+        let mut s = failed.snap.lock().unwrap();
+        s.total_bytes = 0;
+        s.total_blocks = 0;
+        s.bytes_downloaded = 0;
+        s.connections.clear();
+    }
+    let app = app(&[failed]);
+    assert_eq!(app.entries[0].progress(), None);
+    let screen = capture(&app, 80, 24);
+    assert!(screen.contains("Failed"), "{screen}");
+    assert!(screen.contains("unknown"), "{screen}");
+    assert!(screen.contains("HTTP 503"), "{screen}");
+    assert!(!screen.contains("Complete"), "{screen}");
+    assert!(!screen.contains("100.0%"), "{screen}");
+}
+
+#[test]
+fn selected_status_is_independent_of_other_paused_tasks() {
+    let app = app(&[
+        Stub::new(TaskUiStatus::Downloading, "active.iso"),
+        Stub::new(TaskUiStatus::Paused, "paused.zip"),
+    ]);
+    let screen = capture(&app, 80, 24);
+    let heading = screen.lines().nth(1).unwrap();
+    assert!(
+        heading.contains("active.iso") && heading.contains("Active"),
+        "{heading}"
+    );
+    assert!(!heading.contains("Paused"));
+}
+
+#[test]
+fn help_activity_and_confirmation_close_without_quitting() {
+    let mut app = app(&[Stub::new(TaskUiStatus::Downloading, "active.iso")]);
+    for key in ['?', 'l'] {
+        app.handle_key(KeyCode::Char(key), KeyModifiers::NONE);
+        let screen = capture(&app, 80, 24);
+        assert!(screen.contains(if key == '?' { "Help" } else { "Activity" }));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.should_exit);
+        assert!(app.overlay == Overlay::None);
+    }
+    app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+    app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.entries.len(), 1);
+    assert!(!app.should_exit);
+}
+
+#[tokio::test]
+async fn slow_snapshots_do_not_block_progress_or_url_input() {
+    let mut slow = Stub::new(TaskUiStatus::Downloading, "slow.iso");
+    Arc::get_mut(&mut slow).unwrap().gate = Some(Arc::new(tokio::sync::Notify::new()));
+    let fast = Stub::new(TaskUiStatus::Downloading, "fast.iso");
+    let mut app = app(&[slow, fast.clone()]);
+    app.entries.iter_mut().for_each(|e| e.snapshot = None);
+    app.input = InputMode::AddUrl {
+        buffer: "https://example.com/".into(),
+        error: None,
+    };
+    settle(&mut app, |a| a.entries[1].snapshot.is_some()).await;
+    assert!(app.entries[0].snapshot.is_none());
+    assert_eq!(
+        app.entries[1].snapshot.as_ref().unwrap().bytes_downloaded,
+        4 * 1024 * 1024
+    );
+    app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+    assert!(!app.should_exit);
+    assert!(app.view().input.unwrap().ends_with('q'));
+    assert!(!app.view().can_add);
+    app.shutdown_tasks().await;
+}
+
+#[tokio::test]
+async fn invalid_urls_stay_in_prompt_and_valid_urls_use_factory() {
+    let mut app = app(&[]);
+    let added = Stub::new(TaskUiStatus::Queued, "new.zip");
+    let factory_task = added.clone();
+    app.factory = Some(Arc::new(move |url| {
+        assert_eq!(url, "https://example.com/new.zip");
+        let t = factory_task.clone();
+        Box::pin(async move { Ok(t as Arc<dyn TaskControl>) })
+    }));
+    app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE);
+    if let InputMode::AddUrl { buffer, .. } = &mut app.input {
+        *buffer = "ftp://example.com/file".into();
+    }
+    app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.view().input_error.is_some());
+    assert!(app.add_job.is_none());
+    if let InputMode::AddUrl { buffer, .. } = &mut app.input {
+        *buffer = "https://example.com/new.zip".into();
+    }
+    app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+    settle(&mut app, |a| a.entries.len() == 1).await;
+    assert!(app.view().input.is_none());
+    assert!(!app.should_exit);
+    app.shutdown_tasks().await;
+}
+
+#[tokio::test]
+async fn removal_requires_confirmation_and_allows_worker_to_flush() {
+    let task = Stub::new(TaskUiStatus::Downloading, "active.iso");
+    let mut app = app(std::slice::from_ref(&task));
+    let flushed = Arc::new(AtomicBool::new(false));
+    let completed = flushed.clone();
+    app.entries[0].handle = Some(tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        completed.store(true, Ordering::Release);
+    }));
+    app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+    assert_eq!(app.entries.len(), 1);
+    assert!(!task.removed.load(Ordering::Acquire));
+    app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.entries.is_empty());
+    assert!(task.removed.load(Ordering::Acquire));
+    app.shutdown_tasks().await;
+    assert!(flushed.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn retry_replaces_failed_task_only_after_factory_succeeds() {
+    let failed = Stub::new(TaskUiStatus::Failed, "failed.iso");
+    let replacement = Stub::new(TaskUiStatus::Queued, "retry.iso");
+    let mut app = app(std::slice::from_ref(&failed));
+    let new = replacement.clone();
+    app.factory = Some(Arc::new(move |_| {
+        let t = new.clone();
+        Box::pin(async move { Ok(t as Arc<dyn TaskControl>) })
+    }));
+    app.handle_key(KeyCode::Char('R'), KeyModifiers::NONE);
+    assert!(!failed.removed.load(Ordering::Acquire));
+    settle(&mut app, |a| a.add_job.is_none()).await;
+    assert_eq!(app.entries.len(), 1);
+    assert!(failed.removed.load(Ordering::Acquire));
+    assert_eq!(app.entries[0].ui_status(), TaskUiStatus::Queued);
+    app.shutdown_tasks().await;
+}
+
+#[tokio::test]
+async fn failed_retry_keeps_original_task_visible() {
+    let failed = Stub::new(TaskUiStatus::Failed, "failed.iso");
+    let mut app = app(std::slice::from_ref(&failed));
+    app.factory = Some(Arc::new(|_| {
+        Box::pin(async { Err("server unavailable".into()) })
+    }));
+    app.handle_key(KeyCode::Char('R'), KeyModifiers::NONE);
+    settle(&mut app, |a| a.add_job.is_none()).await;
+    assert_eq!(app.entries.len(), 1);
+    assert!(!failed.removed.load(Ordering::Acquire));
+    assert!(app.notice.as_ref().unwrap().contains("server unavailable"));
+    app.shutdown_tasks().await;
+}
+
+#[test]
+fn batch_pause_does_not_touch_completed_or_failed_tasks() {
+    let active = Stub::new(TaskUiStatus::Downloading, "active.iso");
+    let done = Stub::new(TaskUiStatus::Done, "done.iso");
+    let failed = Stub::new(TaskUiStatus::Failed, "failed.iso");
+    let app = app(&[active.clone(), done.clone(), failed.clone()]);
+    app.toggle_pause_all();
+    assert_eq!(active.ui_status(), TaskUiStatus::Paused);
+    assert_eq!(done.ui_status(), TaskUiStatus::Done);
+    assert_eq!(failed.ui_status(), TaskUiStatus::Failed);
+}
+
+#[test]
+fn activity_history_can_be_scrolled_without_changing_selection() {
+    let mut app = app(&[Stub::new(TaskUiStatus::Downloading, "active.iso")]);
+    for i in 0..20 {
+        app.logs.push(format!("INFO message-{i:02}"));
+    }
+    app.handle_key(KeyCode::Char('l'), KeyModifiers::NONE);
+    app.handle_key(KeyCode::Home, KeyModifiers::NONE);
+    assert!(capture(&app, 80, 24).contains("message-00"));
+    app.handle_key(KeyCode::End, KeyModifiers::NONE);
+    assert!(capture(&app, 80, 24).contains("message-19"));
+    assert_eq!(app.selected, 0);
+}
+
+#[test]
+fn stopping_completed_download_does_not_change_success() {
+    let task = Stub::new(TaskUiStatus::Done, "done.iso");
+    let mut app = app(std::slice::from_ref(&task));
+    app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+    assert_eq!(task.ui_status(), TaskUiStatus::Done);
+}
+
+#[test]
+fn connection_scrolling_has_no_dead_zone_after_reaching_the_end() {
+    let mut app = app(&[Stub::new(TaskUiStatus::Downloading, "active.iso")]);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    for _ in 0..20 {
+        app.handle_key(KeyCode::Char(']'), KeyModifiers::NONE);
+        terminal.draw(|f| app.draw(f)).unwrap();
+    }
+    assert!(capture(&app, 80, 24).contains("203.0.113.8"));
+    app.handle_key(KeyCode::Char('['), KeyModifiers::NONE);
+    terminal.draw(|f| app.draw(f)).unwrap();
+    assert!(capture(&app, 80, 24).contains("203.0.113.1"));
+}
