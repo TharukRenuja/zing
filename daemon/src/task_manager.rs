@@ -6,10 +6,37 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, Mutex};
-use zing_core::downloader::{ConflictPolicy, DownloadTask};
+use zing_core::downloader::{ConflictPolicy, DownloadTask, TaskSnapshot};
 use zing_core::engine::event::{EngineEvent, EventBus, TaskId};
 use zing_core::storage::ControlFile;
 use zing_core::util::run_hook;
+
+/// Keep RPC/session metadata in sync with the core's authoritative file path.
+fn update_snapshot(t: &mut TaskInfo, snap: &TaskSnapshot) {
+    if !snap.filename.is_empty() {
+        t.filename = snap.filename.clone();
+    }
+    if snap.total_bytes > 0 {
+        t.total_bytes = Some(snap.total_bytes);
+    }
+    t.downloaded = snap.bytes_downloaded;
+    t.speed = snap.speed as f64;
+    t.peak_speed = t.peak_speed.max(snap.peak_speed as f64);
+    t.completed_blocks = snap.completed_blocks;
+    t.total_blocks = snap.total_blocks;
+    t.connections = snap
+        .connections
+        .iter()
+        .map(|c| ConnInfo {
+            id: c.id,
+            segment_id: c.segment_id,
+            speed_bytes_per_sec: c.speed_bytes_per_sec,
+            bytes_downloaded: c.bytes_downloaded,
+            addr: c.addr.clone(),
+            started_secs_ago: c.started_at.elapsed().as_secs(),
+        })
+        .collect();
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PENDING_ID: AtomicU64 = AtomicU64::new(1);
@@ -734,26 +761,7 @@ impl TaskManager {
                     let mut tasks = poll_tasks.lock().await;
                     if let Some(t) = tasks.get_mut(&id) {
                         if t.worker_gen == gen {
-                            if snap.total_bytes > 0 {
-                                t.total_bytes = Some(snap.total_bytes);
-                            }
-                            t.downloaded = snap.bytes_downloaded;
-                            t.speed = snap.speed as f64;
-                            t.peak_speed = t.peak_speed.max(snap.peak_speed as f64);
-                            t.completed_blocks = snap.completed_blocks;
-                            t.total_blocks = snap.total_blocks;
-                            t.connections = snap
-                                .connections
-                                .iter()
-                                .map(|c| ConnInfo {
-                                    id: c.id,
-                                    segment_id: c.segment_id,
-                                    speed_bytes_per_sec: c.speed_bytes_per_sec,
-                                    bytes_downloaded: c.bytes_downloaded,
-                                    addr: c.addr.clone(),
-                                    started_secs_ago: c.started_at.elapsed().as_secs(),
-                                })
-                                .collect();
+                            update_snapshot(t, &snap);
                         }
                     }
                 }
@@ -761,6 +769,9 @@ impl TaskManager {
 
             let result = task.run_with_shutdown(shutdown_rx).await;
             snapshot_poller.abort();
+            let _ = snapshot_poller.await;
+            // Fast downloads may finish before the next periodic snapshot.
+            let final_snapshot = task.snapshot().await;
 
             let was_success = {
                 let mut tasks = tasks_arc2.lock().await;
@@ -768,6 +779,9 @@ impl TaskManager {
                 if !is_current {
                     false
                 } else {
+                    if let Some(t) = tasks.get_mut(&id) {
+                        update_snapshot(t, &final_snapshot);
+                    }
                     match &result {
                         Ok(()) => {
                             if let Some(t) = tasks.get_mut(&id) {

@@ -102,8 +102,7 @@ pub async fn probe(
     let content_disposition = resp
         .headers()
         .get("content-disposition")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+        .map(|value| crate::filename::decode_content_disposition(value.as_bytes()));
 
     // A HEAD response has no body: the size comes from Content-Length, range
     // support from Accept-Ranges, and there is no body to time a bandwidth
@@ -139,7 +138,14 @@ pub async fn probe(
             Ok(b) => b.len() as f64,
             Err(e) => {
                 tracing::debug!("Probe body read failed: {e}");
-                return ServerProfile::default();
+                return ServerProfile {
+                    protocol,
+                    total_size,
+                    supports_ranges,
+                    rtt,
+                    content_disposition,
+                    ..ServerProfile::default()
+                };
             }
         };
         let body_secs = body_start.elapsed().as_secs_f64().max(0.001);

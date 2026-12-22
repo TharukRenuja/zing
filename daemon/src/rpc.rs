@@ -945,6 +945,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fast_unicode_download_reports_final_path_and_honors_explicit_name() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/opaque-token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                    }
+                    // Let the initial snapshot happen before naming is resolved.
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Disposition: attachment; filename=\"notes \xc2\xa9.pdf\"\r\nConnection: close\r\n\r\nDATA").await;
+                });
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let (mgr, stx) = test_setup();
+        for (subdir, explicit, expected) in [
+            ("auto", None, "notes ©.pdf"),
+            ("explicit", Some("chosen.pdf"), "chosen.pdf"),
+        ] {
+            let directory = root.path().join(subdir);
+            std::fs::create_dir_all(&directory).unwrap();
+            let response = handle_request(
+                make_req(
+                    "zing.addUri",
+                    Some(json!({"url":url,"dir":directory,"filename":explicit})),
+                ),
+                TEST_TOKEN,
+                &mgr,
+                &stx,
+            )
+            .await;
+            assert!(response.error.is_none(), "{:?}", response.error);
+            let id = response.result.unwrap()["id"].as_u64().unwrap();
+            let task = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let task = mgr.get_task(id).await.unwrap();
+                    if task.status == crate::task_manager::TaskStatus::Completed {
+                        break task;
+                    }
+                    assert!(
+                        !matches!(task.status, crate::task_manager::TaskStatus::Failed(_)),
+                        "{:?}",
+                        task.status
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let expected = directory.join(expected);
+            assert_eq!(std::path::Path::new(&task.filename), expected.as_path());
+            assert_eq!(std::fs::read(&expected).unwrap(), b"DATA");
+            let status = handle_request(
+                make_req("zing.tellStatus", Some(json!({"id":id}))),
+                TEST_TOKEN,
+                &mgr,
+                &stx,
+            )
+            .await
+            .result
+            .unwrap();
+            assert_eq!(status["filename"].as_str(), expected.to_str());
+            assert_eq!(status["downloaded"], 4);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn test_handle_add_uri() {
         let (mgr, stx) = test_setup();
         let params = json!({
