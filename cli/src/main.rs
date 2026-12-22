@@ -2025,7 +2025,9 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
         let bwlimit = args.bwlimit.clone();
         let download_dir = download_dir.clone();
         let bus = bus.clone();
-        let shutdown_tx = shutdown_tx.clone();
+        // Subscribe before queuing: broadcast signals are not replayed to
+        // receivers created after a concurrency slot becomes available.
+        let mut task_shutdown = shutdown_tx.subscribe();
         let quit_requested = Arc::clone(&quit_requested);
         let sem = semaphore.clone();
         let on_complete = args.on_download_complete.clone();
@@ -2066,11 +2068,21 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             cfg.throttle_reprobe.unwrap_or(true)
         };
         join_set.spawn(async move {
+            if quit_requested.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             let _permit = if let Some(ref s) = sem {
-                Some(s.acquire().await.expect("semaphore"))
+                Some(tokio::select! {
+                    biased;
+                    _ = task_shutdown.recv() => return Ok(None),
+                    permit = s.acquire() => permit.expect("semaphore"),
+                })
             } else {
                 None
             };
+            if quit_requested.load(Ordering::Acquire) {
+                return Ok(None);
+            }
 
             tokio::fs::create_dir_all(&download_dir)
                 .await
@@ -2137,7 +2149,6 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 }
             }
 
-            let task_shutdown = shutdown_tx.subscribe();
             match task.run_with_shutdown(task_shutdown).await {
                 Ok(()) => {}
                 Err(e) => {

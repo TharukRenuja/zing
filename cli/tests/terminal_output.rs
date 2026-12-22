@@ -23,10 +23,13 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
+    let stall = Arc::new(AtomicBool::new(false));
+    let stall_server = stall.clone();
     let server = std::thread::spawn(move || {
         while !stopping.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let stalled = stall_server.load(Ordering::Relaxed);
                     std::thread::spawn(move || {
                         let mut request = Vec::new();
                         let mut buf = [0; 1024];
@@ -85,6 +88,9 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
                             {
                                 return;
                             }
+                            if stalled && range != Some("bytes=0-65535") && offset == 65536 {
+                                std::thread::sleep(Duration::from_secs(15));
+                            }
                             if range != Some("bytes=0-65535") && path != "fast" {
                                 std::thread::sleep(Duration::from_millis(40));
                             }
@@ -95,7 +101,15 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
             }
         }
     });
-    for (width, mixed) in [(40, false), (80, false), (120, false), (80, true)] {
+    for (width, mixed, queued) in [
+        (40, false, false),
+        (80, false, false),
+        (120, false, false),
+        (80, true, false),
+        (80, false, true),
+        (100, false, false),
+    ] {
+        stall.store(width == 100, Ordering::Relaxed);
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config");
         std::fs::create_dir(&config).unwrap();
@@ -141,6 +155,9 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
             format!("http://127.0.0.1:{port}/two"),
             format!("http://127.0.0.1:{port}/three"),
         ]);
+        if queued {
+            command.args(["--max-concurrent", "1"]);
+        }
         command
             .env("ZING_CONFIG_DIR", config)
             .env("TERM", "xterm-256color")
@@ -186,15 +203,19 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
                 captured.extend_from_slice(&buf[..n]);
             }
             let names = [if mixed { "fast" } else { "one" }, "two", "three"];
-            let ready = names.iter().all(|name| {
-                File::open(root.path().join(format!("long-文件-©-{name}.bin")))
-                    .and_then(|mut file| {
-                        let mut bytes = [0; 1024];
-                        file.read_exact(&mut bytes)?;
-                        Ok(bytes == [b'Z'; 1024])
-                    })
-                    .unwrap_or(false)
-            });
+            let ready_count = names
+                .iter()
+                .filter(|name| {
+                    File::open(root.path().join(format!("long-文件-©-{name}.bin")))
+                        .and_then(|mut file| {
+                            let mut bytes = [0; 1024];
+                            file.read_exact(&mut bytes)?;
+                            Ok(bytes == [b'Z'; 1024])
+                        })
+                        .unwrap_or(false)
+                })
+                .count();
+            let ready = ready_count >= if queued { 1 } else { 3 };
             if !interrupted && ready && started.elapsed() > Duration::from_millis(700) {
                 master.write_all(b"\x03").unwrap();
                 interrupted = true;
@@ -240,7 +261,13 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
         assert!(screen.contains("COMMAND"), "width {width}:\n{screen}");
         assert_eq!(
             screen.matches("Paused").count(),
-            if mixed { 2 } else { 3 },
+            if queued {
+                1
+            } else if mixed {
+                2
+            } else {
+                3
+            },
             "width {width}:\n{screen}"
         );
         assert!(!screen.contains("[="), "width {width}:\n{screen}");
@@ -253,8 +280,21 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
             usize::from(mixed),
             "{screen}"
         );
+        if queued {
+            assert_eq!(
+                ["one", "two", "three"]
+                    .iter()
+                    .filter(|name| root.path().join(format!("long-文件-©-{name}.bin")).exists())
+                    .count(),
+                1,
+                "queued task started after Ctrl+C"
+            );
+        }
         for file in [if mixed { "fast" } else { "one" }, "two", "three"] {
             let path = root.path().join(format!("long-文件-©-{file}.bin"));
+            if queued && !path.exists() {
+                continue;
+            }
             if file == "fast" {
                 assert!(!path.with_extension("bin.zing").exists());
             } else {
@@ -263,6 +303,31 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
                     .starts_with(b"ZI"));
             }
             assert_eq!(&std::fs::read(path).unwrap()[..1024], &[b'Z'; 1024]);
+        }
+        if width == 100 {
+            // Resume the stalled transfers and verify the entire file, not
+            // just the presence of a control file after interruption.
+            stall.store(false, Ordering::Relaxed);
+            let resumed = Command::new(
+                std::env::var_os("ZING_TEST_BINARY")
+                    .unwrap_or_else(|| env!("CARGO_BIN_EXE_zing").into()),
+            )
+            .args(["--standalone", "--quiet", "--max-time", "10", "-W"])
+            .arg(root.path())
+            .args(["one", "two", "three"].map(|name| format!("http://127.0.0.1:{port}/{name}")))
+            .env("ZING_CONFIG_DIR", root.path().join("config"))
+            .output()
+            .unwrap();
+            assert!(
+                resumed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&resumed.stderr)
+            );
+            for name in ["one", "two", "three"] {
+                let path = root.path().join(format!("long-文件-©-{name}.bin"));
+                assert_eq!(std::fs::read(&path).unwrap(), vec![b'Z'; 1048576]);
+                assert!(!path.with_extension("bin.zing").exists());
+            }
         }
     }
     stop.store(true, Ordering::Relaxed);

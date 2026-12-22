@@ -570,6 +570,11 @@ impl DownloadTask {
                 Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     tracing::debug!("Shutdown received, finishing current segments...");
                     state_clone.done.store(true, Ordering::Release);
+                    // Wake requests/body reads already waiting on the network.
+                    // Setting `done` alone is only observed after the next
+                    // chunk, which may never arrive from a stalled server.
+                    let _ = state_clone.pause_tx.send(true);
+                    state_clone.completion.notify_one();
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
             }
