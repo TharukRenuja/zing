@@ -11,6 +11,12 @@ use crate::task::TaskUiStatus;
 
 mod activity;
 
+#[derive(Default)]
+pub(crate) struct RenderState {
+    pub connection_scroll: usize,
+    pub activity_scroll: usize,
+}
+
 pub(crate) struct ViewState<'a> {
     pub layout: layout::Preference,
     pub countdown: Option<u64>,
@@ -31,25 +37,17 @@ pub(crate) fn render_unified(
     selected: usize,
     logs: &[String],
     view: &ViewState<'_>,
-) -> usize {
+) -> RenderState {
     let entry = entries.get(selected);
     let count = entry
         .and_then(|e| e.snapshot.as_ref())
         .map_or(0, |s| s.connections.len());
-    let Some(rects) = layout::unified(
-        area,
-        count,
-        entries.len(),
-        view.input.is_some(),
-        view.layout,
-        logs.len()
-            .saturating_add(usize::from(view.notice.is_some())),
-    ) else {
+    let Some(rects) = layout::unified(area, view.input.is_some(), view.layout) else {
         frame.render_widget(
             Paragraph::new("Terminal too small: use at least 40 x 20").alignment(Alignment::Center),
             area,
         );
-        return 0;
+        return RenderState::default();
     };
     let connection_scroll = view
         .connection_scroll
@@ -133,14 +131,24 @@ pub(crate) fn render_unified(
         );
     }
     render_footer(frame, rects.footer, entry, view);
+    let mut activity_scroll = view.activity_scroll;
     if view.overlay != Overlay::None {
-        let mut activity = logs.to_vec();
-        if let Some(reason) = entry.and_then(|e| e.control.failure_reason()) {
-            activity.push(format!("ERROR: {reason}"));
-        }
-        render_overlay(frame, area, &activity, view.overlay, view.activity_scroll);
+        let activity = activity_content(logs, entry);
+        activity_scroll =
+            render_overlay(frame, area, &activity, view.overlay, view.activity_scroll);
     }
-    connection_scroll
+    RenderState {
+        connection_scroll,
+        activity_scroll,
+    }
+}
+
+fn activity_content(logs: &[String], entry: Option<&Entry>) -> Vec<String> {
+    let mut activity = logs.to_vec();
+    if let Some(reason) = entry.and_then(|e| e.control.failure_reason()) {
+        activity.push(format!("ERROR: {reason}"));
+    }
+    activity
 }
 
 fn status(status: TaskUiStatus) -> (&'static str, Color) {
@@ -438,7 +446,7 @@ fn render_connections(frame: &mut Frame, area: Rect, entry: &Entry, scroll: usiz
                 Constraint::Length(2),
                 Constraint::Fill(1),
                 Constraint::Length(11),
-                Constraint::Length(7),
+                Constraint::Length(8),
             ],
         )
     };
@@ -617,12 +625,29 @@ fn render_footer(frame: &mut Frame, area: Rect, entry: Option<&Entry>, view: &Vi
     frame.render_widget(Line::from(spans), area);
 }
 
-fn render_overlay(frame: &mut Frame, area: Rect, logs: &[String], overlay: Overlay, scroll: usize) {
-    let popup = Rect::new(
-        area.x + 1,
-        area.y + 1,
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(2),
+fn render_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    logs: &[String],
+    overlay: Overlay,
+    scroll: usize,
+) -> usize {
+    let [_, popup, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    frame.render_widget(Clear, footer);
+    frame.render_widget(
+        Line::from(if overlay == Overlay::Activity && area.width < 64 {
+            "j/k scroll  l/Esc close  q quit"
+        } else if overlay == Overlay::Activity {
+            "↑/↓ scroll  PgUp/PgDn page  Home oldest  End latest  l/Esc close  q quit"
+        } else {
+            "?/Esc close  q quit"
+        }),
+        footer,
     );
     frame.render_widget(Clear, popup);
     let block = Block::default()
@@ -635,9 +660,10 @@ fn render_overlay(frame: &mut Frame, area: Rect, logs: &[String], overlay: Overl
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if overlay == Overlay::Activity {
-        activity::render_logs(frame, inner, logs, scroll);
+        activity::render_logs(frame, inner, logs, scroll)
     } else {
         frame.render_widget(Paragraph::new("j/k or arrows  Select download\np / Space      Pause or resume selected\nP              Pause or resume all active\n[ / ]          Scroll connections\na              Add HTTP(S) URL\nv              Cycle layout (session only)\no              Keep open after completion (any time)\nx / s          Stop selected; retain partial file\nr              Remove from list (confirmation)\nR              Retry selected (requires URL factory)\nl              Show recent activity\n?              Show help\nEsc            Close input, confirmation, or overlay\nq / Ctrl+C     Quit and retain resumable downloads"),inner);
+        0
     }
 }
 

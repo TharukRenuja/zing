@@ -176,7 +176,7 @@ impl TuiApp {
 
     fn draw(&mut self, frame: &mut ratatui::Frame) {
         let logs = self.logs.lines();
-        self.connection_scroll = widgets::render_unified(
+        let rendered = widgets::render_unified(
             frame,
             frame.area(),
             &self.entries,
@@ -184,6 +184,8 @@ impl TuiApp {
             &logs,
             &self.view(),
         );
+        self.connection_scroll = rendered.connection_scroll;
+        self.activity_scroll = rendered.activity_scroll;
     }
 
     fn view(&self) -> widgets::ViewState<'_> {
@@ -368,18 +370,14 @@ impl TuiApp {
         if self.overlay == Overlay::Activity {
             match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.activity_scroll =
-                        self.activity_scroll.saturating_add(1).min(self.logs.len())
+                    self.activity_scroll = self.activity_scroll.saturating_add(1)
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.activity_scroll = self.activity_scroll.saturating_sub(1)
                 }
-                KeyCode::PageUp => {
-                    self.activity_scroll =
-                        self.activity_scroll.saturating_add(10).min(self.logs.len())
-                }
+                KeyCode::PageUp => self.activity_scroll = self.activity_scroll.saturating_add(10),
                 KeyCode::PageDown => self.activity_scroll = self.activity_scroll.saturating_sub(10),
-                KeyCode::Home => self.activity_scroll = self.logs.len(),
+                KeyCode::Home => self.activity_scroll = usize::MAX,
                 KeyCode::End => self.activity_scroll = 0,
                 _ => {}
             }

@@ -47,55 +47,45 @@ pub struct UnifiedRects {
     pub footer: Rect,
 }
 
-/// Reserve navigation space before allocating the selected task's diagnostics.
-pub fn unified(
-    area: Rect,
-    connection_count: usize,
-    task_count: usize,
-    input: bool,
-    preference: Preference,
-    activity_lines: usize,
-) -> Option<UnifiedRects> {
+/// Geometry follows terminal dimensions only. Queue and log updates never move panels.
+pub fn unified(area: Rect, input: bool, preference: Preference) -> Option<UnifiedRects> {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         return None;
     }
-    if area.width >= 100 {
-        // Diagnostics need rows, not a percentage of an arbitrarily tall terminal.
-        let connection_height = connection_count.saturating_add(3).clamp(4, 12) as u16;
-        let task_rows = if preference == Preference::Inspector {
-            2
-        } else {
-            1
-        };
-        let task_height = task_count
-            .saturating_mul(task_rows)
-            .saturating_add(3)
-            .clamp(6, 14) as u16;
-        let desired = match preference {
-            Preference::Classic => 7 + connection_height.max(task_height),
-            Preference::Compact => 1 + 6.max(task_height) + connection_height,
-            Preference::Inspector => task_height.max(7 + connection_height),
-        };
-        let body_height = desired.min(area.height.saturating_sub(5));
-        let activity_height = (activity_lines.saturating_add(2).clamp(3, 7) as u16)
-            .min(area.height.saturating_sub(body_height + 2));
-        let [title, body, activity, _, footer] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(body_height),
-            Constraint::Length(activity_height),
-            Constraint::Min(0),
-            Constraint::Length(1),
+    let activity_height = if area.height >= 32 {
+        5
+    } else if area.height >= 24 || (input && area.height >= 22) {
+        3
+    } else {
+        1
+    };
+    let [title, body, activity, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(activity_height),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let connection_height = (area.height / 5).clamp(4, 10);
+    let header_height = |width: u16| if width < 48 { 7 } else { 6 };
+    let (header, connections, tasks) = if area.width < 100 {
+        let [header, connections, tasks] = Layout::vertical([
+            Constraint::Length(header_height(body.width)),
+            Constraint::Length(connection_height),
+            Constraint::Min(6),
         ])
-        .areas(area);
-        let (header, connections, tasks) = match preference {
+        .areas(body);
+        (header, connections, tasks)
+    } else {
+        match preference {
             Preference::Classic => {
                 let [header, _, lower] = Layout::vertical([
-                    Constraint::Length(6),
+                    Constraint::Length(header_height(body.width)),
                     Constraint::Length(1),
                     Constraint::Fill(1),
                 ])
                 .areas(body);
-                let [connections, _, tasks] = Layout::horizontal([
+                let [left, _, tasks] = Layout::horizontal([
                     Constraint::Percentage(48),
                     Constraint::Length(1),
                     Constraint::Fill(1),
@@ -104,23 +94,20 @@ pub fn unified(
                 (
                     header,
                     Rect {
-                        height: connection_height.min(connections.height),
-                        ..connections
+                        height: connection_height.min(left.height),
+                        ..left
                     },
-                    Rect {
-                        height: task_height.min(tasks.height),
-                        ..tasks
-                    },
+                    tasks,
                 )
             }
             Preference::Compact => {
                 let [upper, _, connections] = Layout::vertical([
-                    Constraint::Min(6),
+                    Constraint::Min(7),
                     Constraint::Length(1),
                     Constraint::Length(connection_height),
                 ])
                 .areas(body);
-                let [header, _, tasks] = Layout::horizontal([
+                let [left, _, tasks] = Layout::horizontal([
                     Constraint::Percentage(48),
                     Constraint::Length(1),
                     Constraint::Fill(1),
@@ -128,8 +115,8 @@ pub fn unified(
                 .areas(upper);
                 (
                     Rect {
-                        height: 6,
-                        ..header
+                        height: header_height(left.width),
+                        ..left
                     },
                     connections,
                     tasks,
@@ -142,45 +129,23 @@ pub fn unified(
                     Constraint::Fill(1),
                 ])
                 .areas(body);
-                let tasks = Rect {
-                    height: task_height.min(tasks.height),
-                    ..tasks
-                };
-                let [header, _, connections] = Layout::vertical([
-                    Constraint::Length(6),
+                let [header, _, lower] = Layout::vertical([
+                    Constraint::Length(header_height(right.width)),
                     Constraint::Length(1),
                     Constraint::Fill(1),
                 ])
                 .areas(right);
-                (header, connections, tasks)
+                (
+                    header,
+                    Rect {
+                        height: connection_height.min(lower.height),
+                        ..lower
+                    },
+                    tasks,
+                )
             }
-        };
-        return Some(UnifiedRects {
-            title,
-            header,
-            connections,
-            tasks,
-            activity,
-            footer,
-        });
-    }
-    let header_height = if area.width < 64 { 7 } else { 6 };
-    let activity_height = if input && area.height >= 22 { 3 } else { 1 };
-    let connection_budget = area
-        .height
-        .saturating_sub(1 + header_height + 6 + activity_height + 1);
-    let connection_height = (connection_count.saturating_add(4).min(9) as u16)
-        .max(3)
-        .min(connection_budget);
-    let [title, header, connections, tasks, activity, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(header_height),
-        Constraint::Length(connection_height),
-        Constraint::Min(6),
-        Constraint::Length(activity_height),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+        }
+    };
     Some(UnifiedRects {
         title,
         header,
@@ -200,7 +165,7 @@ mod tests {
         for (width, height) in [(40, 20), (80, 24), (120, 36)] {
             for input in [false, true] {
                 let area = Rect::new(3, 5, width, height);
-                let rects = unified(area, 16, 3, input, Preference::Classic, 0).unwrap();
+                let rects = unified(area, input, Preference::Classic).unwrap();
                 assert!(rects.tasks.height >= 6, "{width}x{height}, input={input}");
                 assert!(rects.connections.height >= 4);
                 assert_eq!(rects.footer.bottom(), area.bottom());
@@ -214,26 +179,36 @@ mod tests {
 
     #[test]
     fn rejects_unusable_terminal_sizes() {
-        assert!(unified(Rect::new(0, 0, 39, 24), 4, 3, false, Preference::Classic, 0).is_none());
-        assert!(unified(Rect::new(0, 0, 80, 19), 4, 3, false, Preference::Classic, 0).is_none());
+        assert!(unified(Rect::new(0, 0, 39, 24), false, Preference::Classic).is_none());
+        assert!(unified(Rect::new(0, 0, 80, 19), false, Preference::Classic).is_none());
     }
 }
 
 #[cfg(test)]
-mod density_tests {
+mod responsive_tests {
     use super::*;
     #[test]
-    fn sparse_downloads_do_not_expand_panels_to_fill_tall_terminals() {
+    fn list_fills_remaining_space_and_activity_stays_above_footer() {
         for preference in [
             Preference::Classic,
             Preference::Compact,
             Preference::Inspector,
         ] {
-            let rects = unified(Rect::new(0, 0, 120, 60), 1, 1, false, preference, 0).unwrap();
-            assert!(rects.header.height <= 7);
-            assert!(rects.connections.height <= 6);
-            assert!(rects.tasks.height <= 6);
-            assert!(rects.activity.height >= 3);
+            for (w, h) in [(40, 20), (80, 24), (100, 20), (120, 36), (180, 60)] {
+                let area = Rect::new(3, 5, w, h);
+                let r = unified(area, false, preference).unwrap();
+                assert_eq!(r.activity.bottom(), r.footer.top());
+                assert_eq!(r.footer.bottom(), area.bottom());
+                assert!(r.header.height <= 7);
+                assert!(r.tasks.height >= 6);
+                assert!(r.connections.height >= 4);
+                for rect in [r.header, r.connections, r.tasks, r.activity] {
+                    assert_eq!(rect.intersection(area), rect);
+                }
+                if h >= 36 {
+                    assert!(r.tasks.height > h / 2);
+                }
+            }
         }
     }
 }

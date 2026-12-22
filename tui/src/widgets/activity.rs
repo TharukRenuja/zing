@@ -2,16 +2,29 @@ use super::*;
 
 pub(super) fn styled_log_line(text: &str) -> Line<'static> {
     let clean = clean_log_line(text);
-    let (color, modifier) = if clean.starts_with("ERROR") {
-        (Color::Red, Modifier::BOLD)
-    } else if clean.starts_with("WARN") {
-        (Color::Yellow, Modifier::empty())
-    } else if clean.starts_with("DEBUG") || clean.starts_with("TRACE") {
-        (Color::DarkGray, Modifier::empty())
-    } else {
-        (Color::Gray, Modifier::empty())
+    let level = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
+        .into_iter()
+        .find(|level| {
+            clean
+                .strip_prefix(level)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', ' ']))
+        });
+    let Some(level) = level else {
+        return Line::from(clean);
     };
-    Line::styled(clean, Style::default().fg(color).add_modifier(modifier))
+    let color = match level {
+        "ERROR" => Color::Red,
+        "WARN" => Color::Yellow,
+        "INFO" => Color::Cyan,
+        _ => Color::Gray,
+    };
+    Line::from(vec![
+        Span::styled(
+            level.to_owned(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(clean[level.len()..].to_owned()),
+    ])
 }
 
 /// Remove ANSI escape sequences, the leading RFC3339 timestamp, and the
@@ -30,13 +43,13 @@ fn clean_log_line(text: &str) -> String {
         return without_ansi;
     };
     let rest = &without_ansi[idx..];
+    let level_end = rest.find([' ', ':']).unwrap_or(rest.len());
+    if rest[level_end..].starts_with(':') {
+        return rest.to_owned();
+    }
     // Cut at the first ": " which separates the module target from the
     // message (e.g. "INFO zing_core::downloader: Probe: ..." -> "INFO Probe: ...").
     if let Some(colon) = rest.find(": ") {
-        let level_end = rest
-            .find(' ')
-            .or_else(|| rest.find(':'))
-            .unwrap_or(rest.len());
         let level = &rest[..level_end];
         let message = rest[colon + 2..].trim_start();
         format!("{level}: {message}")
@@ -63,17 +76,52 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-pub(super) fn render_logs(frame: &mut Frame, area: Rect, logs: &[String], scroll: usize) {
+/// Wrap styled graphemes rather than bytes, retaining severity colors and wide characters.
+pub(super) fn wrapped_logs(logs: &[String], width: u16) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    for log in logs {
+        for text in log.lines() {
+            let line = styled_log_line(text);
+            let mut row = Vec::new();
+            let mut used = 0;
+            for glyph in line.styled_graphemes(Style::default()) {
+                let size = Span::raw(glyph.symbol).width();
+                if used + size > width as usize && !row.is_empty() {
+                    rows.push(Line::from(std::mem::take(&mut row)));
+                    used = 0;
+                }
+                row.push(Span::styled(glyph.symbol.to_owned(), glyph.style));
+                used += size;
+            }
+            rows.push(Line::from(row));
+        }
+    }
+    rows
+}
+
+pub(super) fn render_logs(frame: &mut Frame, area: Rect, logs: &[String], scroll: usize) -> usize {
     let height = area.height as usize;
-    let end = logs
-        .len()
-        .saturating_sub(scroll.min(logs.len().saturating_sub(height)));
-    let start = end.saturating_sub(height);
-    let lines = logs[start..end]
+    // Most frames need only the newest few rows, even with a full log buffer.
+    let mut rows = logs
         .iter()
-        .map(|line| styled_log_line(line))
+        .rev()
+        .flat_map(|log| {
+            wrapped_logs(std::slice::from_ref(log), area.width)
+                .into_iter()
+                .rev()
+        })
+        .take(height.saturating_add(scroll))
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines), area);
+    let effective_scroll = scroll.min(rows.len().saturating_sub(height));
+    rows.reverse();
+    frame.render_widget(
+        Paragraph::new(rows.into_iter().take(height).collect::<Vec<_>>()),
+        area,
+    );
+    effective_scroll
 }
 
 #[cfg(test)]
@@ -124,5 +172,38 @@ mod tests {
         assert_eq!(clean_log_line(err), "ERROR: boom");
         let dbg = "2026-08-01T12:00:00.000000Z DEBUG zing_core::downloader: trace point";
         assert_eq!(clean_log_line(dbg), "DEBUG: trace point");
+    }
+}
+
+#[cfg(test)]
+mod rendering_tests {
+    use super::*;
+    #[test]
+    fn levels_are_colored_while_messages_keep_terminal_foreground() {
+        for (level, color) in [
+            ("INFO", Color::Cyan),
+            ("WARN", Color::Yellow),
+            ("ERROR", Color::Red),
+            ("DEBUG", Color::Gray),
+            ("TRACE", Color::Gray),
+        ] {
+            let line = styled_log_line(&format!("{level}: message: details"));
+            assert_eq!(line.spans[0].content, level);
+            assert_eq!(line.spans[0].style.fg, Some(color));
+            assert_eq!(line.spans[1].content, ": message: details");
+            assert_eq!(line.spans[1].style.fg, None);
+        }
+    }
+    #[test]
+    fn wrapping_preserves_unicode_and_the_entire_message() {
+        let text = "INFO: café 下载 👩‍💻 abcdefghijklmnopqrstuvwxyz";
+        let rows = wrapped_logs(&[text.into()], 12);
+        assert!(rows.len() > 1);
+        assert!(rows.iter().all(|r| r.width() <= 12));
+        let joined = rows
+            .iter()
+            .flat_map(|r| r.spans.iter().map(|s| s.content.as_ref()))
+            .collect::<String>();
+        assert_eq!(joined, text);
     }
 }

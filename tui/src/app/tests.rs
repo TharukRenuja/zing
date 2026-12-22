@@ -530,3 +530,42 @@ fn spare_width_preserves_connection_addresses_and_inactive_metrics_are_useful() 
     assert!(screen.contains("1 stopped"), "{screen}");
     assert!(!screen.contains("ETA"), "{screen}");
 }
+
+#[test]
+fn activity_covers_the_content_edges_and_replaces_download_controls() {
+    let mut app = app(&[Stub::new(TaskUiStatus::Downloading, "active.iso")]);
+    app.logs.push("INFO: connection ready");
+    app.overlay = Overlay::Activity;
+    for (width, height) in [(40, 20), (80, 24), (120, 36)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 1)].symbol(), "┌");
+        assert_eq!(buffer[(width - 1, 1)].symbol(), "┐");
+        assert_eq!(buffer[(width - 1, height - 2)].symbol(), "┘");
+        assert_eq!(buffer[(1, 2)].fg, ratatui::style::Color::Cyan);
+        let screen = capture(&app, width, height);
+        assert!(!screen.contains("Selected download"));
+        assert!(!screen.contains("Downloads"));
+        assert!(!screen.contains("p pause"));
+    }
+}
+
+#[test]
+fn wrapped_activity_scrolls_by_visible_rows_without_a_home_dead_zone() {
+    let mut app = app(&[]);
+    app.logs
+        .push(format!("INFO: {} tail-marker", "长消息abcdef ".repeat(200)));
+    app.overlay = Overlay::Activity;
+    let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+    app.handle_key(KeyCode::Home, KeyModifiers::NONE);
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let top = app.activity_scroll;
+    assert!(top > 20);
+    assert!(capture(&app, 40, 20).contains("INFO:"));
+    app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+    terminal.draw(|f| app.draw(f)).unwrap();
+    assert_eq!(app.activity_scroll, top - 1);
+    app.handle_key(KeyCode::End, KeyModifiers::NONE);
+    assert!(capture(&app, 40, 20).contains("tail-marker"));
+}

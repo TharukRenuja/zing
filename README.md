@@ -218,7 +218,7 @@ The TUI supports these download flags (see the limitations below):
 | `s` / `x` | Stop selected; retain partial files |
 | `o` | Keep open after completion (works during a transfer too) |
 
-The selected download always shows progress, size, speed beside ETA, source, peak speed, blocks, and connection details. The download list stays visible. Classic places connections and downloads side by side; compact puts the selected summary beside the list with connections below; inspector gives the list a left column and the selected download and connections a larger right column. Narrow terminals use a stacked layout with the same controls.
+The selected download always shows progress, size, speed beside ETA, source, peak speed, blocks, and connection details. The download list stays visible. Classic places connections and downloads side by side; compact puts the selected summary beside the list with connections below; inspector gives the list a left column and the selected download and connections a larger right column. Narrow terminals use a stacked layout with the same controls. Panel positions follow terminal dimensions rather than file or log counts: the download list fills the available height, the selected summary grows when narrow, connections remain bounded and scrollable, and activity stays above the footer. Expanded activity uses the entire content area, with colored severity tags and wrapped messages.
 
 Save your preference in the normal zing configuration:
 
