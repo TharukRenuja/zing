@@ -8,6 +8,7 @@ mod extension;
 mod help;
 mod native_host;
 mod options;
+mod output;
 mod progress;
 #[cfg(feature = "tui")]
 mod remote_task;
@@ -652,18 +653,16 @@ async fn download_with_progress(url: &str) -> Result<Vec<u8>> {
                 let rem = total - downloaded;
                 let eta = if speed > 0.0 { rem as f64 / speed } else { 0.0 };
                 eprint!(
-                    "\r  Downloading {:.1} MB / {:.1} MB ({:.0}%) at {:.1} MB/s ETA {:.0}s  ",
-                    downloaded as f64 / 1_048_576.0,
-                    total as f64 / 1_048_576.0,
-                    pct,
-                    speed / 1_048_576.0,
-                    eta,
+                    "\r  Downloading {} / {} ({pct:.0}%) at {} ETA {eta:.0}s  ",
+                    output::bytes(downloaded),
+                    output::bytes(total),
+                    output::speed(speed as u64),
                 );
             } else {
                 eprint!(
-                    "\r  Downloaded {:.1} MB at {:.1} MB/s  ",
-                    downloaded as f64 / 1_048_576.0,
-                    speed / 1_048_576.0,
+                    "\r  Downloaded {} at {}  ",
+                    output::bytes(downloaded),
+                    output::speed(speed as u64),
                 );
             }
             last_tick = now;
@@ -940,6 +939,7 @@ fn main() -> Result<()> {
         print!("{}", help::render(topic));
         return Ok(());
     }
+    output::configure_colors();
     options::apply_config(&mut args, &matches, &Config::load(None))?;
 
     // -v stands in for curl's verbose flag. zing's tracing is far more detailed
@@ -1009,7 +1009,8 @@ fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
         )
-        .with_writer(writer);
+        .with_writer(writer)
+        .with_ansi(args.log.is_none() && output::colors_enabled());
 
     // On a terminal, a timestamp and a module path in front of every line make
     // the state output read like a log dump. Drop both, and keep the level so a
@@ -1018,11 +1019,7 @@ fn main() -> Result<()> {
     if args.log.is_some() {
         subscriber.compact().init();
     } else {
-        subscriber
-            .compact()
-            .without_time()
-            .with_target(false)
-            .init();
+        subscriber.event_format(output::HumanLogs).init();
     }
 
     // The native messaging host is spawned by the browser and keeps its own
@@ -1764,34 +1761,23 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                         )
                         .await;
                         if let Some(done) = done {
-                            print_daemon_summary(&done);
+                            print_daemon_summary(&done, pt);
                         }
                     }));
                 }
                 Err(e) => tracing::error!("Daemon error: {e}"),
             }
         }
-        // Ctrl+C in daemon mode detaches: the transfer deliberately outlives
-        // this process, so say so rather than exiting silently like a crash.
-        {
-            let ids: Vec<u64> = daemon_ids.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    progress::print_below_bars(&format!(
-                        "Detached — still downloading in the daemon ({}).\n  zing list     check progress\n  zing remove <id>  stop it",
-                        ids.iter()
-                            .map(|i| i.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                }
-                std::process::exit(0);
-            });
-        }
-
-        // Wait for all progress listeners so the CLI doesn't exit before showing results
-        for h in handles {
-            let _ = h.await;
+        // Detach the display cleanly; daemon-owned downloads continue running.
+        tokio::select! {
+            _ = async {for handle in &mut handles {let _=handle.await;}}=>{},
+            _ = tokio::signal::ctrl_c()=>{
+                for handle in &handles {handle.abort();}
+                for handle in handles {let _=handle.await;}
+                display.lock().unwrap_or_else(|e|e.into_inner()).finish_all();
+                drop(display);
+                eprintln!("{} — still downloading in the daemon ({})\n  zing task list        check progress\n  zing task pause <id>  pause a transfer",output::paint("Detached",output::Role::Warning),daemon_ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", "));
+            }
         }
         return Ok(());
     }
@@ -2309,7 +2295,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 Some((s.id, lines))
             }
             TaskOutcome::Cancelled { id, msg } => Some((*id, vec![msg.clone()])),
-            TaskOutcome::Failed(msg) => Some((0, vec![format!("\x1b[31mERROR\x1b[0m {msg}")])),
+            TaskOutcome::Failed(msg) => Some((0, vec![output::failure(msg)])),
             TaskOutcome::Request { id, line } => line.clone().map(|l| (*id, vec![l])),
             TaskOutcome::Paused {
                 id,
@@ -2920,7 +2906,10 @@ async fn run_config_edit() -> Result<()> {
 
     println!("=== Configuration Editor ===");
     println!();
-    println!("  \x1b[1mDownloads\x1b[0m");
+    println!(
+        "  {}",
+        output::paint_stdout("Downloads", output::Role::Bold)
+    );
     println!(
         "    Preferred Download Location: {}",
         cfg.download_dir
@@ -2943,7 +2932,7 @@ async fn run_config_edit() -> Result<()> {
             .unwrap_or_else(|| "3 (default)".to_string())
     );
     println!();
-    println!("  \x1b[1mUpdates\x1b[0m");
+    println!("  {}", output::paint_stdout("Updates", output::Role::Bold));
     println!(
         "    Check For New Version: {}",
         match cfg.update_check_interval_days {
@@ -2953,7 +2942,7 @@ async fn run_config_edit() -> Result<()> {
         }
     );
     println!();
-    println!("  \x1b[1mEngine\x1b[0m");
+    println!("  {}", output::paint_stdout("Engine", output::Role::Bold));
     let end_game_str = cfg
         .end_game
         .map(|v| if v { "enabled" } else { "disabled" })
@@ -2969,7 +2958,13 @@ async fn run_config_edit() -> Result<()> {
         cfg.retry_after_max_seconds
     );
     println!();
-    println!("  \x1b[1mAutomatic Connections (used when -N is not given)\x1b[0m");
+    println!(
+        "  {}",
+        output::paint_stdout(
+            "Automatic Connections (used when -N is not given)",
+            output::Role::Bold
+        )
+    );
     println!(
         "    Max Parallel Connections:      {}",
         cfg.auto.max_connections
@@ -2988,7 +2983,10 @@ async fn run_config_edit() -> Result<()> {
     );
     println!();
 
-    println!("  \x1b[1mTerminal UI\x1b[0m");
+    println!(
+        "  {}",
+        output::paint_stdout("Terminal UI", output::Role::Bold)
+    );
     println!("    Layout: {}", cfg.tui.layout);
     println!(
         "    Auto-close: {} ({}s)",
@@ -3199,17 +3197,19 @@ async fn run_list() -> Result<()> {
                     return Ok(());
                 }
 
-                let green = "\x1b[32m";
-                let red = "\x1b[31m";
-                let yellow = "\x1b[33m";
-                let cyan = "\x1b[36m";
-                let reset = "\x1b[0m";
-
-                let status_color = |s: &str| match s {
-                    "Downloading" | "Active" | "running" => format!("{green}{s}{reset}"),
-                    "Paused" | "paused" => format!("{yellow}{s}{reset}"),
-                    "Failed" | "Error" | "failed" => format!("{red}{s}{reset}"),
-                    _ => s.to_string(),
+                let status_color = |label: &str, status: &str| {
+                    let role = if status.starts_with("Failed(") {
+                        output::Role::Error
+                    } else {
+                        match status {
+                            "Downloading" | "Active" | "running" => output::Role::Accent,
+                            "Paused" | "paused" => output::Role::Warning,
+                            "Failed" | "Error" | "failed" => output::Role::Error,
+                            "Completed" | "Complete" => output::Role::Success,
+                            _ => output::Role::Muted,
+                        }
+                    };
+                    output::paint_stdout(label, role)
                 };
 
                 let rows: Vec<(String, String, String, String, String)> = tasks
@@ -3232,20 +3232,20 @@ async fn run_list() -> Result<()> {
                             format!(
                                 "{:>5.1}% ({}/{})",
                                 pct,
-                                zing_core::human::human_bytes(downloaded),
-                                zing_core::human::human_bytes(total)
+                                output::bytes(downloaded),
+                                output::bytes(total)
                             )
                         } else {
-                            zing_core::human::human_bytes(downloaded)
+                            output::bytes(downloaded)
                         };
                         let speed_str = if speed > 0.0 {
-                            format!("{}/s", zing_core::human::human_speed(speed as u64))
+                            output::speed(speed as u64)
                         } else {
                             "-".to_string()
                         };
                         (
-                            format!("{cyan}{id}{reset}"),
-                            status_color(status_short),
+                            output::paint_stdout(&id.to_string(), output::Role::Accent),
+                            status_color(status_short, status),
                             progress,
                             speed_str,
                             filename.to_string(),
@@ -3294,34 +3294,11 @@ async fn run_list() -> Result<()> {
     Ok(())
 }
 
-fn visible_len(s: &str) -> usize {
-    let mut count = 0;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            while let Some(&c2) = chars.peek() {
-                chars.next();
-                if c2 == 'm' {
-                    break;
-                }
-            }
-        } else {
-            count += 1;
-        }
-    }
-    count
+fn visible_len(text: &str) -> usize {
+    console::measure_text_width(text)
 }
-
-fn truncate_width(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    if max == 0 {
-        return String::new();
-    }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
+fn truncate_width(text: &str, max: usize) -> String {
+    console::truncate_str(text, max, "…").into_owned()
 }
 
 fn pad_visible(s: &str, width: usize) -> String {
@@ -3335,63 +3312,23 @@ fn pad_visible(s: &str, width: usize) -> String {
 
 /// The completion line for a task driven by the daemon. Same shape as the
 /// standalone summary, sourced from the daemon's `TaskCompleted` event.
-fn format_duration(d: std::time::Duration) -> String {
-    let secs = d.as_secs_f64();
-    if secs < 60.0 {
-        format!("{secs:.1}s")
-    } else {
-        format!("{}m{:02}s", (secs as u64) / 60, (secs as u64) % 60)
+fn print_daemon_summary(done: &daemon_client::Completion, progress: ProgressType) {
+    for line in output::completion(
+        &done.filename,
+        done.total_bytes,
+        std::time::Duration::from_secs_f64(done.duration_secs),
+        None,
+    ) {
+        if progress == ProgressType::Bar {
+            print_below_bars(&line);
+        } else {
+            eprintln!("{line}");
+        }
     }
 }
 
-fn print_daemon_summary(done: &daemon_client::Completion) {
-    let green = "\x1b[32m";
-    let dim = "\x1b[2m";
-    let reset = "\x1b[0m";
-    let elapsed = format_duration(std::time::Duration::from_secs_f64(done.duration_secs));
-    let speed = if done.duration_secs > 0.0 {
-        (done.total_bytes as f64 / done.duration_secs) as u64
-    } else {
-        0
-    };
-    print_below_bars(&format!(
-        "{green}\u{2713}{reset} \u{1b}[1m{}\u{1b}[0m {dim}({} · {} · {}){reset}",
-        done.filename,
-        zing_core::human::human_bytes(done.total_bytes),
-        elapsed,
-        zing_core::human::human_speed(speed),
-    ));
-}
-
-/// Build the one line that reports an interrupted download.
-///
-/// Ctrl+C used to produce three timestamped log lines that repeated the same
-/// news; the only thing the user needs is how far it got.
 fn paused_line(filename: &str, bytes: u64, total: Option<u64>) -> String {
-    let yellow = "\x1b[33m";
-    let dim = "\x1b[2m";
-    let reset = "\x1b[0m";
-
-    let progress = match total.filter(|t| *t > 0) {
-        Some(t) => format!(
-            "{} of {} ({:.1}%)",
-            zing_core::human::human_bytes(bytes),
-            zing_core::human::human_bytes(t),
-            bytes as f64 / t as f64 * 100.0
-        ),
-        None => zing_core::human::human_bytes(bytes),
-    };
-    // Keep the line to one row: a long name wrapped onto a second line reads as
-    // two separate messages.
-    let suffix = format!(" \u{2014} {progress}");
-    let name = crate::progress::base_name(filename);
-    let budget = progress::terminal_width().saturating_sub(suffix.chars().count() + 12);
-    format!(
-        "{yellow}\u{23f8}{reset} Paused {bold_white}{name}{reset_bold_white}{dim}{suffix}{reset}",
-        name = crate::progress::truncate_name(name, budget),
-        bold_white = "\x1b[1m",
-        reset_bold_white = "\x1b[0m"
-    )
+    output::paused(filename, bytes, total)
 }
 
 /// How a task ended, reported once the progress display is done.
@@ -3432,45 +3369,10 @@ fn download_summary_line(
     elapsed: std::time::Duration,
     checksum_ok: Option<bool>,
 ) -> Vec<String> {
-    let size = std::fs::metadata(filename).map(|m| m.len()).unwrap_or(0);
-    let avg_speed = if elapsed.as_secs_f64() > 0.0 {
-        (size as f64 / elapsed.as_secs_f64()) as u64
-    } else {
-        0
-    };
-
-    let green = "\x1b[32m";
-    let red = "\x1b[31m";
-    let bold = "\x1b[1m";
-    let dim = "\x1b[2m";
-    let reset = "\x1b[0m";
-
-    let status = match checksum_ok {
-        Some(true) => format!("{green}✓{reset} {green}{bold}{filename}{reset}"),
-        Some(false) => format!("{red}✗{reset} {red}{bold}{filename}{reset}"),
-        None => format!("{green}✓{reset} {bold}{filename}{reset}"),
-    };
-
-    let line = format!(
-        "{status} {dim}({size} · {elapsed} · {speed}){reset}",
-        size = zing_core::human::human_bytes(size),
-        elapsed = {
-            let s = elapsed.as_secs_f64();
-            if s < 60.0 {
-                format!("{s:.1}s")
-            } else {
-                format!("{}m{:02}s", (s as u64) / 60, (s as u64) % 60)
-            }
-        },
-        speed = zing_core::human::human_speed(avg_speed),
-    );
-    let mut out = vec![line];
-    match checksum_ok {
-        Some(true) => out.push(format!("{green}  Checksum: OK{reset}")),
-        Some(false) => out.push(format!("{red}  Checksum: MISMATCH{reset}")),
-        None => {}
-    }
-    out
+    let size = std::fs::metadata(filename)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    output::completion(filename, size, elapsed, checksum_ok)
 }
 
 /// Drive the shared bar display from in-process engine events.

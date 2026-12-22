@@ -45,6 +45,8 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 clap_complete = "4"
 dirs = "6"
 indicatif = "0.18"
+console = "0.16"
+unicode-segmentation = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "process"] }
 url = "2"
 serde = { version = "1", features = ["derive"] }
@@ -71,5 +73,6 @@ tui = ["dep:zing-tui"]
 
 
 [dev-dependencies]
+indicatif = { version = "0.18", features = ["in_memory"] }
 tempfile = "3"
 md-5 = "0.10"

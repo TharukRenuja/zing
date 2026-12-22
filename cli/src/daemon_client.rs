@@ -68,40 +68,41 @@ pub async fn subscribe_and_show_progress(
                         },
                     );
                 }
-                "TaskCompleted" => {
-                    lock(display).on_completed(id);
-                    done = Some(Completion {
-                        total_bytes: event
-                            .get("total_bytes")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0),
-                        duration_secs: event
-                            .get("duration_secs")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        filename: event
-                            .get("filename")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                            .unwrap_or_else(|| filename.clone()),
-                    });
-                    break;
-                }
-                "TaskFailed" => {
-                    let error = event
-                        .get("error")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
-                    lock(display).on_failed(id);
-                    eprintln!("Error: {error}");
-                    break;
-                }
+                "TaskCompleted" => lock(display).on_completed(id),
+                "TaskFailed" => lock(display).on_failed(id),
                 _ => {}
             },
-            ProgressType::None => match event_type {
-                "TaskCompleted" | "TaskFailed" => break,
-                _ => {}
-            },
+            ProgressType::None => {}
+        }
+        if event_type == "TaskCompleted" {
+            done = Some(Completion {
+                total_bytes: event
+                    .get("total_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                duration_secs: event
+                    .get("duration_secs")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                filename: event
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&filename)
+                    .to_owned(),
+            });
+            break;
+        }
+        if event_type == "TaskFailed" {
+            let error = event
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            if progress_type == ProgressType::Bar {
+                lock(display).print_final(id, &[crate::output::failure(error)]);
+            } else if progress_type == ProgressType::None {
+                eprintln!("{}", crate::output::failure(error));
+            }
+            break;
         }
     }
     done

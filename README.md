@@ -415,6 +415,17 @@ zing --on-download-error  "echo 'Failed: {}' >> ~/failures.log" https://example.
 
 ### Logging
 
+Human download results use the same binary units as live progress (`KiB`, `MiB`,
+`GiB`) and label average speed as `avg`. Filenames use the terminal foreground;
+cyan marks active progress, green success, yellow pauses/warnings, and red failures.
+Set `NO_COLOR=1` to disable styling. Redirected human output is plain text.
+Download status is written to stderr; response bodies and JSON progress remain on
+stdout. `--quiet` hides live progress while retaining the final outcome.
+
+Ctrl+C in standalone mode saves partial downloads and resume state before exiting.
+When connected to the daemon, Ctrl+C detaches the CLI display and leaves downloads
+running; use `zing task pause ID` to pause a daemon transfer.
+
 <details>
 <summary>Log to file instead of stderr</summary>
 

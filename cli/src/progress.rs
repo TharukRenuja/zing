@@ -35,19 +35,15 @@ pub fn without_progress<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Print a line beneath the progress bars, clearing their region first.
-///
-/// A finished bar is two lines tall, so a bare `println!` would land on top of
-/// or below a leftover bar and read as a second progress bar. `MultiProgress`
-/// does the cursor arithmetic under its own lock, which also avoids racing the
-/// bar renderer.
+/// Print a human status through the active display, or directly to stderr
+/// when progress is hidden. The display owns all cursor positioning.
 pub fn print_below_bars(line: &str) {
     let display = progress_display().try_lock().ok().and_then(|g| g.clone());
     match display {
-        Some(mp) => {
+        Some(mp) if !mp.is_hidden() => {
             let _ = mp.println(line);
         }
-        None => println!("{line}"),
+        _ => eprintln!("{line}"),
     }
 }
 
@@ -58,7 +54,7 @@ pub enum BarLayout {
     Wide,
     /// Two lines, smaller sizes and no block count.
     Medium,
-    /// One line with the essentials only.
+    /// Two compact lines with the essentials only.
     Narrow,
 }
 
@@ -111,17 +107,17 @@ pub const BAR_GLYPHS: [(&str, &str, &str); 4] = [
 fn bar_style_for(layout: BarLayout, glyphs: (&str, &str, &str)) -> indicatif::ProgressStyle {
     let (fill, head, empty) = glyphs;
     let line1 = match layout {
-        BarLayout::Narrow => "{prefix:.bold.yellow} {wide_msg:>}",
-        _ => "{prefix:.bold.yellow}{wide_msg:>}",
+        BarLayout::Narrow => "{prefix:.bold} {wide_msg:>}",
+        _ => "{prefix:.bold}{wide_msg:>}",
     };
     let line2 = match layout {
         BarLayout::Wide => {
             "  [{wide_bar:.cyan}] {percent:>3}%  {bytes}/{total_bytes}  \
-             {bytes_per_sec}  eta {eta}  ⏱ {elapsed}"
+             {bytes_per_sec}  ETA {eta}  elapsed {elapsed}"
         }
         BarLayout::Medium => {
             "  [{wide_bar:.cyan}] {percent:>3}%  {bytes}/{total_bytes}  \
-             {bytes_per_sec}  {eta}"
+             {bytes_per_sec}  ETA {eta}"
         }
         BarLayout::Narrow => "  [{wide_bar:.cyan}] {percent:>3}%  {bytes_per_sec}",
     };
@@ -133,10 +129,10 @@ fn bar_style_for(layout: BarLayout, glyphs: (&str, &str, &str)) -> indicatif::Pr
 
 /// The style for downloads whose total size is unknown.
 fn bar_style_unknown(layout: BarLayout) -> indicatif::ProgressStyle {
-    let line1 = "{prefix:.bold.yellow}{wide_msg:>}";
+    let line1 = "{prefix:.bold}{wide_msg:>}";
     let line2 = match layout {
         BarLayout::Narrow => "  [{wide_bar:.cyan}] {bytes}  {bytes_per_sec}",
-        _ => "  [{wide_bar:.cyan}] {bytes}  {bytes_per_sec}  ⏱ {elapsed}",
+        _ => "  [{wide_bar:.cyan}] {bytes}  {bytes_per_sec}  elapsed {elapsed}",
     };
     indicatif::ProgressStyle::default_bar()
         .template(&format!("{line1}\n{line2}"))
@@ -144,48 +140,8 @@ fn bar_style_unknown(layout: BarLayout) -> indicatif::ProgressStyle {
         .progress_chars("=>.")
 }
 
-#[cfg(unix)]
 pub fn terminal_width() -> usize {
-    use std::os::fd::AsRawFd;
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(std::io::stderr().as_raw_fd(), libc::TIOCGWINSZ, &mut ws) == 0
-            && ws.ws_col > 0
-        {
-            ws.ws_col as usize
-        } else {
-            80
-        }
-    }
-}
-
-#[cfg(not(unix))]
-pub fn terminal_width() -> usize {
-    80
-}
-
-/// Erase the last `rows` rows the cursor sits below, and leave the cursor on
-/// the first of them.
-///
-/// Every rendered bar line ends in a newline, so after a draw the cursor is
-/// exactly `rows` below the top of the block. That makes the block's position
-/// known without asking the terminal where the cursor is, which is what lets the
-/// rows be cleared precisely.
-fn erase_rows(rows: usize) {
-    use std::io::Write;
-    if rows == 0 {
-        return;
-    }
-    let mut err = std::io::stderr();
-    let _ = write!(err, "\x1b[{rows}A");
-    for i in 0..rows {
-        let _ = write!(err, "\r\x1b[2K");
-        if i + 1 < rows {
-            let _ = write!(err, "\x1b[1B");
-        }
-    }
-    let _ = write!(err, "\x1b[{rows}A");
-    let _ = err.flush();
+    usize::from(console::Term::stderr().size().1).max(1)
 }
 
 /// Everything the bar needs about one transfer, independent of where the
@@ -219,23 +175,28 @@ pub fn base_name(path: &str) -> &str {
 /// generated token — so a long name loses its head rather than its end, and the
 /// cut is marked so it is obvious the name is not whole.
 pub fn truncate_name(name: &str, max: usize) -> String {
-    const ELLIPSIS: &str = "...";
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= max {
-        return name.to_string();
+    use unicode_segmentation::UnicodeSegmentation;
+    if console::measure_text_width(name) <= max {
+        return name.to_owned();
     }
-    if max <= ELLIPSIS.len() {
-        return chars.iter().take(max).collect();
+    if max <= 3 {
+        return console::truncate_str(name, max, "").into_owned();
     }
-    // Keep a little of the head for context, and the rest of the budget for the
-    // tail.
-    let tail = max - ELLIPSIS.len();
-    let head = (tail / 4).max(1);
-    let tail_len = tail - head;
-    let mut out: String = chars.iter().take(head).collect();
-    out.push_str(ELLIPSIS);
-    out.extend(chars[chars.len() - tail_len..].iter());
-    out
+    let budget = max - 3;
+    let head_budget = (budget / 4).max(1);
+    let head = console::truncate_str(name, head_budget, "");
+    let mut tail = Vec::new();
+    let mut used = 0;
+    for glyph in name.graphemes(true).rev() {
+        let width = console::measure_text_width(glyph);
+        if used + width > budget - head_budget {
+            break;
+        }
+        used += width;
+        tail.push(glyph);
+    }
+    tail.reverse();
+    format!("{head}...{}", tail.concat())
 }
 
 /// Per-task render state.
@@ -375,7 +336,7 @@ impl BarDisplay {
     /// both halves on screen at any width.
     fn set_prefix(entry: &mut Entry, width: usize, status_cols: usize) {
         // One column of gap, so the two halves never touch.
-        let avail = width.saturating_sub(status_cols + 1);
+        let avail = width.saturating_sub(status_cols + 2);
         entry
             .bar
             .set_prefix(format!(" {}", truncate_name(&entry.name, avail)));
@@ -417,7 +378,7 @@ impl BarDisplay {
         };
         entry.phase = None;
 
-        Self::set_prefix(entry, width, status.chars().count());
+        Self::set_prefix(entry, width, console::measure_text_width(&status));
 
         if entry.paused {
             entry
@@ -441,8 +402,11 @@ impl BarDisplay {
     /// to the bar length, and a two-line leftover reads as a second bar. The
     /// per-file summary line is printed separately.
     pub fn on_completed(&mut self, id: u64) {
+        self.finished.insert(id);
         if let Some(entry) = self.bars.remove(&id) {
+            entry.bar.disable_steady_tick();
             entry.bar.finish_and_clear();
+            self.mp.remove(&entry.bar);
         }
     }
 
@@ -457,8 +421,11 @@ impl BarDisplay {
     }
 
     pub fn on_failed(&mut self, id: u64) {
+        self.finished.insert(id);
         if let Some(entry) = self.bars.remove(&id) {
+            entry.bar.disable_steady_tick();
             entry.bar.finish_and_clear();
+            self.mp.remove(&entry.bar);
         }
     }
 
@@ -471,21 +438,24 @@ impl BarDisplay {
     pub fn print_final(&mut self, id: u64, lines: &[String]) {
         self.finished.insert(id);
         if let Some(entry) = self.bars.remove(&id) {
+            entry.bar.disable_steady_tick();
             entry.bar.finish_and_clear();
-            // indicatif's erase walks up from the cursor and, because every bar
-            // line ends in a newline, it takes out the last row of the bar and
-            // the row below it, and stops on the bar's first row. Clear that
-            // one, or the filename line outlives the bar it belonged to.
-            erase_rows(1);
+            self.mp.remove(&entry.bar);
         }
         for line in lines {
-            let _ = self.mp.println(line);
+            if self.mp.is_hidden() {
+                eprintln!("{line}");
+            } else {
+                let _ = self.mp.println(line);
+            }
         }
     }
 
     pub fn finish_all(&mut self) {
         for (_, entry) in self.bars.drain() {
+            entry.bar.disable_steady_tick();
             entry.bar.finish_and_clear();
+            self.mp.remove(&entry.bar);
         }
     }
 }
@@ -636,6 +606,62 @@ mod tests {
         let mut d = BarDisplay::new();
         d.on_created(2, "b.iso");
         d.on_completed(2);
+        d.on_progress(2, Some("late.bin"), &ProgressView::default());
         assert!(d.bars.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod terminal_cleanup_tests {
+    use super::*;
+    use indicatif::{InMemoryTerm, ProgressDrawTarget, TermLike};
+    #[test]
+    fn multiple_interrupted_bars_leave_only_final_lines_and_a_clean_prompt() {
+        for width in [40, 80, 120] {
+            let term = InMemoryTerm::new(40, width);
+            term.write_line("COMMAND").unwrap();
+            let mut display = BarDisplay::new();
+            display.width = width as usize;
+            display.layout = BarLayout::for_width(width as usize);
+            display
+                .mp
+                .set_draw_target(ProgressDrawTarget::term_like_with_hz(
+                    Box::new(term.clone()),
+                    255,
+                ));
+            for id in 1..=3 {
+                display.on_created(id, "long-文件-©-download-with-a-very-long-name.bin");
+                display.on_progress(
+                    id,
+                    None,
+                    &ProgressView {
+                        bytes_downloaded: 1024,
+                        total_bytes: Some(4096),
+                        connections: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            for id in 1..=3 {
+                display.on_paused(id);
+                display.print_final(id, &[format!("Paused file-{id}")]);
+            }
+            display.finish_all();
+            drop(display);
+            term.write_line("PROMPT").unwrap();
+            let screen = term.contents();
+            assert_eq!(
+                screen.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(),
+                vec![
+                    "COMMAND",
+                    "Paused file-1",
+                    "Paused file-2",
+                    "Paused file-3",
+                    "PROMPT"
+                ],
+                "width {width}:\n{screen}"
+            );
+        }
     }
 }
