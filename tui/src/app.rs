@@ -19,6 +19,7 @@ pub struct Entry {
     pub snapshot: Option<TaskSnapshot>,
     handle: Option<tokio::task::JoinHandle<()>>,
     snapshot_handle: Option<tokio::task::JoinHandle<TaskSnapshot>>,
+    activity: ActivityState,
 }
 
 impl Entry {
@@ -47,6 +48,17 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
+struct ActivityState {
+    status: Option<TaskUiStatus>,
+    filename: Option<String>,
+    connection_note: Option<String>,
+    rename_note: Option<String>,
+    resumed: bool,
+    verification: Option<String>,
+    limit: Option<usize>,
+}
+
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -55,6 +67,7 @@ pub(crate) enum Overlay {
     None,
     Activity,
     Help,
+    Options,
 }
 
 enum InputMode {
@@ -71,6 +84,7 @@ struct AddJob {
 }
 
 pub struct TuiApp {
+    session: crate::SessionContext,
     daemon: bool,
     no_color: bool,
     exit_statuses: Vec<TaskUiStatus>,
@@ -104,6 +118,7 @@ impl TuiApp {
             Some(Arc::new(tokio::sync::Semaphore::new(opts.max_concurrent)))
         };
         let mut app = Self {
+            session: opts.session,
             daemon: opts.daemon,
             no_color: std::env::var_os("NO_COLOR").is_some(),
             exit_statuses: Vec::new(),
@@ -127,6 +142,15 @@ impl TuiApp {
             sem,
             shutdown_tx,
         };
+        if let Some(name) = &app.session.input_name {
+            app.logs.push(format!(
+                "INFO: Loaded {} URLs from {name}",
+                app.session.initial_count
+            ));
+        } else if app.session.attached {
+            app.logs
+                .push("INFO: Viewing existing daemon tasks; closing this view leaves them running");
+        }
         for task in opts.tasks {
             let entry = app.make_entry(task);
             app.entries.push(entry);
@@ -141,6 +165,7 @@ impl TuiApp {
             snapshot: None,
             handle,
             snapshot_handle: None,
+            activity: ActivityState::default(),
         }
     }
 
@@ -206,6 +231,7 @@ impl TuiApp {
         };
         widgets::ViewState {
             daemon: self.daemon,
+            session: &self.session,
             layout: self.layout,
             countdown: self.close_deadline.map(|d| {
                 d.saturating_duration_since(Instant::now())
@@ -279,6 +305,102 @@ impl TuiApp {
                 entry.snapshot_handle = Some(tokio::spawn(async move { control.snapshot().await }));
             }
         }
+        for entry in &mut self.entries {
+            let Some(snapshot) = &entry.snapshot else {
+                continue;
+            };
+            let name = snapshot
+                .filename
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("Download");
+            let status = entry.control.ui_status();
+            if entry.activity.status != Some(status) {
+                let label = match status {
+                    TaskUiStatus::Queued => "Queued",
+                    TaskUiStatus::Downloading => "Downloading",
+                    TaskUiStatus::Paused => "Paused",
+                    TaskUiStatus::Done => "Transfer finished",
+                    TaskUiStatus::Failed => "Download failed",
+                    TaskUiStatus::Stopped => "Stopped; partial file retained",
+                };
+                self.logs.push(format!(
+                    "{}: {label}: {name}",
+                    if status == TaskUiStatus::Failed {
+                        "ERROR"
+                    } else {
+                        "INFO"
+                    }
+                ));
+                entry.activity.status = Some(status);
+            }
+            if snapshot.rename_note != entry.activity.rename_note {
+                if let Some(note) = &snapshot.rename_note {
+                    self.logs.push(format!("INFO: {note}"));
+                }
+                entry.activity.rename_note = snapshot.rename_note.clone();
+            }
+            if snapshot.rename_note.is_none()
+                && entry
+                    .activity
+                    .filename
+                    .as_deref()
+                    .is_some_and(|old| old != snapshot.filename)
+            {
+                self.logs
+                    .push(format!("INFO: Target filename changed to {name}"));
+            }
+            entry.activity.filename = Some(snapshot.filename.clone());
+            if entry.activity.connection_note != snapshot.connection_note {
+                if let Some(note) = &snapshot.connection_note {
+                    self.logs.push(format!(
+                        "{}: {name}: {note}",
+                        if note.starts_with("Range requests unavailable") {
+                            "WARN"
+                        } else {
+                            "INFO"
+                        }
+                    ));
+                }
+                entry.activity.connection_note = snapshot.connection_note.clone();
+            }
+            if snapshot.resumed && !entry.activity.resumed {
+                self.logs
+                    .push(format!("INFO: Resumed partial download: {name}"));
+                entry.activity.resumed = true;
+            }
+            let details = entry.control.presentation();
+            if self.daemon {
+                if let Some(limit) = details.value("max_concurrent").and_then(|value| {
+                    if value == "Unlimited" {
+                        Some(0)
+                    } else {
+                        value.parse::<usize>().ok()
+                    }
+                }) {
+                    if self.session.limit != Some(limit) && entry.activity.limit != Some(limit) {
+                        self.logs.push(format!(
+                            "INFO: Daemon concurrency changed to {}",
+                            if limit == 0 {
+                                "unlimited".into()
+                            } else {
+                                limit.to_string()
+                            }
+                        ));
+                        self.session.limit = Some(limit);
+                        self.session.limit_source = zing_core::presentation::SettingSource::Daemon;
+                    }
+                    entry.activity.limit = Some(limit);
+                }
+            }
+            let verification = details.verification;
+            if verification != entry.activity.verification {
+                if let Some(value) = &verification {
+                    self.logs.push(format!("INFO: {name}: {value}"));
+                }
+                entry.activity.verification = verification;
+            }
+        }
         self.retiring.retain(|h| !h.is_finished());
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
     }
@@ -337,10 +459,14 @@ impl TuiApp {
 
     fn update_completion(&mut self, now: Instant) {
         let ready = !self.entries.is_empty()
-            && self
-                .entries
-                .iter()
-                .all(|e| e.ui_status() == TaskUiStatus::Done)
+            && self.entries.iter().all(|e| {
+                e.ui_status() == TaskUiStatus::Done
+                    && e.control
+                        .presentation()
+                        .verification
+                        .as_deref()
+                        .is_none_or(|value| value.ends_with(" · Verified"))
+            })
             && self.add_job.is_none()
             && matches!(self.input, InputMode::None)
             && self.overlay == Overlay::None
@@ -405,6 +531,21 @@ impl TuiApp {
             self.should_exit = true;
             return;
         }
+        if self.overlay == Overlay::Options {
+            match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.activity_scroll = self.activity_scroll.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.activity_scroll = self.activity_scroll.saturating_add(1)
+                }
+                KeyCode::PageUp => self.activity_scroll = self.activity_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.activity_scroll = self.activity_scroll.saturating_add(10),
+                KeyCode::Home => self.activity_scroll = 0,
+                KeyCode::End => self.activity_scroll = usize::MAX,
+                _ => {}
+            }
+        }
         if self.overlay == Overlay::Activity {
             match code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -423,6 +564,7 @@ impl TuiApp {
         if self.overlay != Overlay::None {
             if code == KeyCode::Esc
                 || (self.overlay == Overlay::Activity && code == KeyCode::Char('l'))
+                || (self.overlay == Overlay::Options && code == KeyCode::Char('d'))
                 || (self.overlay == Overlay::Help && code == KeyCode::Char('?'))
             {
                 self.overlay = Overlay::None;
@@ -458,6 +600,10 @@ impl TuiApp {
                 self.overlay = Overlay::Activity;
             }
             KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Char('d') => {
+                self.activity_scroll = 0;
+                self.overlay = Overlay::Options;
+            }
             KeyCode::Char('p') | KeyCode::Char(' ') => self.toggle_pause(),
             KeyCode::Char('P') => self.toggle_pause_all(),
             KeyCode::Char('x') | KeyCode::Char('s') => {

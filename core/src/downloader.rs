@@ -72,11 +72,16 @@ struct SharedState {
     pub save_interval_secs: u64,
     pub segment_mgr: Mutex<SegmentManager>,
     pub file: std::sync::Mutex<Option<Arc<std::fs::File>>>,
+    pub phase: std::sync::Mutex<Option<String>>,
+    pub connection_note: std::sync::Mutex<Option<String>>,
+    pub rename_note: std::sync::Mutex<Option<String>>,
+    pub resumed: AtomicBool,
     pub bus: EventBus,
     pub pool: ConnectionPool,
     pub rate_limiter: SharedRateLimiter,
     pub start_time: tokio::sync::Mutex<Instant>,
     pub total_downloaded: AtomicU64,
+    pub known_total: AtomicU64,
     pub alive_workers: AtomicUsize,
     pub done: AtomicBool,
     pub completion: tokio::sync::Notify,
@@ -160,6 +165,10 @@ impl SharedState {
 
 #[derive(Debug, Clone)]
 pub struct TaskSnapshot {
+    pub phase: Option<String>,
+    pub connection_note: Option<String>,
+    pub rename_note: Option<String>,
+    pub resumed: bool,
     pub url: String,
     pub filename: String,
     pub bytes_downloaded: u64,
@@ -450,11 +459,16 @@ impl DownloadTask {
                 save_interval_secs,
                 segment_mgr: Mutex::new(SegmentManager::new(max_connections)),
                 file: std::sync::Mutex::new(None),
+                phase: std::sync::Mutex::new(None),
+                connection_note: std::sync::Mutex::new(None),
+                rename_note: std::sync::Mutex::new(None),
+                resumed: AtomicBool::new(false),
                 bus,
                 pool,
                 rate_limiter,
                 start_time: tokio::sync::Mutex::new(Instant::now()),
                 total_downloaded: AtomicU64::new(0),
+                known_total: AtomicU64::new(0),
                 alive_workers: AtomicUsize::new(0),
                 done: AtomicBool::new(false),
                 completion: tokio::sync::Notify::new(),
@@ -499,7 +513,11 @@ impl DownloadTask {
 
     /// Report the name the task settled on, so a display can replace the
     /// URL-derived guess shown before the server answered.
-    fn emit_renamed(&self, filename: &str) {
+    fn emit_renamed(&self, filename: &str, reason: &str) {
+        *self.state.rename_note.lock().unwrap() = Some(format!(
+            "{reason}: {}",
+            filename.rsplit(['/', '\\']).next().unwrap_or(filename)
+        ));
         self.state.bus.emit(EngineEvent::TaskRenamed {
             id: self.state.id,
             filename: filename.to_string(),
@@ -509,6 +527,7 @@ impl DownloadTask {
     /// Tell observers what pre-transfer work is happening, so a progress display
     /// is not left at 0 B looking hung.
     fn emit_phase(&self, phase: TaskPhase) {
+        *self.state.phase.lock().unwrap() = Some(phase.to_string());
         self.state.bus.emit(EngineEvent::TaskPhase {
             id: self.state.id,
             phase,
@@ -530,14 +549,21 @@ impl DownloadTask {
             self.state.bandwidth_estimate.load(std::sync::atomic::Ordering::Relaxed),
             self.state.done.load(std::sync::atomic::Ordering::Relaxed),
         );
+        let phase = self.state.phase.lock().unwrap().clone();
+        let connection_note = self.state.connection_note.lock().unwrap().clone();
+        let rename_note = self.state.rename_note.lock().unwrap().clone();
         TaskSnapshot {
+            phase,
+            connection_note,
+            rename_note,
+            resumed: self.state.resumed.load(Ordering::Acquire),
             url: self.state.url.lock().await.clone(),
             filename: self.state.filename.lock().await.clone(),
             bytes_downloaded: self
                 .state
                 .total_downloaded
                 .load(std::sync::atomic::Ordering::Relaxed),
-            total_bytes: total_size.max(self.state.max_filesize),
+            total_bytes: total_size.max(self.state.known_total.load(Ordering::Relaxed)),
             speed: self
                 .state
                 .bandwidth_estimate
@@ -652,6 +678,30 @@ impl DownloadTask {
         )
         .await;
 
+        self.state
+            .known_total
+            .store(profile.total_size.unwrap_or(0), Ordering::Relaxed);
+        let adaptive = self
+            .state
+            .segment_mgr
+            .lock()
+            .await
+            .max_connections
+            .is_none();
+        *self.state.connection_note.lock().unwrap() = Some(if !profile.supports_ranges {
+            "Range requests unavailable; using one connection".into()
+        } else if profile.total_size.is_none() {
+            "Size unavailable; using a single stream".into()
+        } else if adaptive
+            && profile
+                .total_size
+                .is_some_and(|size| size < self.state.auto_small_threshold.load(Ordering::Relaxed))
+        {
+            "Small-file policy; one connection is sufficient".into()
+        } else {
+            "Range requests supported".into()
+        });
+
         // The probe's client is not the rate limiter, so with -r set it measures
         // the raw link while the transfer it is sizing is capped. Dividing one
         // by the other is not a headroom estimate: on a 2 MB/s cap it read
@@ -726,7 +776,7 @@ impl DownloadTask {
                         cd_name
                     };
                     *self.state.filename.lock().await = new_name.clone();
-                    self.emit_renamed(&new_name);
+                    self.emit_renamed(&new_name, "Server filename resolved");
                 }
             }
         }
@@ -747,7 +797,7 @@ impl DownloadTask {
                     let new_name = pick_rename_name(&filename);
                     tracing::debug!("File exists, renamed to: {new_name}");
                     *self.state.filename.lock().await = new_name.clone();
-                    self.emit_renamed(&new_name);
+                    self.emit_renamed(&new_name, "Existing file renamed");
                 }
                 ConflictDecision::Cancel => {
                     bail!("File already exists: {filename}");
@@ -870,6 +920,7 @@ impl DownloadTask {
         let mut cf = ControlFile::new(total_size, crate::storage::control::BLOCK_SIZE);
 
         if let Some(ref resume_cf) = resume {
+            self.state.resumed.store(true, Ordering::Release);
             cf.bitfield
                 .raw_bits_mut()
                 .copy_from_slice(resume_cf.bitfield.raw_bits());
@@ -1379,6 +1430,9 @@ impl DownloadTask {
         // Streaming has no segment map, but the response still tells us the
         // total, so the bar can show a percentage and an ETA.
         let content_length = resp.content_length().filter(|n| *n > 0);
+        self.state
+            .known_total
+            .store(content_length.unwrap_or(0), Ordering::Relaxed);
         if content_length.is_none() {
             tracing::debug!("Streaming mode (unknown size)");
         }
@@ -1507,6 +1561,9 @@ impl DownloadTask {
             bail!("HTTP {}", resp.status());
         }
         let content_length = resp.content_length().filter(|n| *n > 0);
+        self.state
+            .known_total
+            .store(content_length.unwrap_or(0), Ordering::Relaxed);
 
         use futures::StreamExt;
         let mut stdout = tokio::io::stdout();

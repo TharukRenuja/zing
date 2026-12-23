@@ -49,6 +49,14 @@ pub struct UnifiedRects {
 
 /// Geometry follows terminal dimensions only. Queue and log updates never move panels.
 pub fn unified(area: Rect, input: bool, preference: Preference) -> Option<UnifiedRects> {
+    unified_with_context(area, input, preference, false)
+}
+pub fn unified_with_context(
+    area: Rect,
+    input: bool,
+    preference: Preference,
+    context: bool,
+) -> Option<UnifiedRects> {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         return None;
     }
@@ -60,7 +68,7 @@ pub fn unified(area: Rect, input: bool, preference: Preference) -> Option<Unifie
         1
     };
     let [title, body, activity, footer] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(if context && area.height >= 24 { 2 } else { 1 }),
         Constraint::Fill(1),
         Constraint::Length(activity_height),
         Constraint::Length(1),

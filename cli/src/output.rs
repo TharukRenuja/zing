@@ -131,7 +131,13 @@ pub fn failure(message: &str) -> String {
 pub fn not_started(filename: &str) -> String {
     let label = url::Url::parse(filename)
         .ok()
-        .map(|url| format!("{}{}", url.authority(), url.path()))
+        .map(|url| {
+            format!(
+                "{}{}",
+                &url[url::Position::BeforeHost..url::Position::AfterPort],
+                url.path()
+            )
+        })
         .unwrap_or_else(|| crate::progress::base_name(filename).to_owned());
     let suffix = " — cancelled while queued";
     let budget = crate::progress::terminal_width().saturating_sub(

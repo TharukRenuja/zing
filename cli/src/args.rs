@@ -18,6 +18,8 @@ pub(crate) fn parse_bandwidth(s: &str) -> Result<u64, String> {
 #[derive(Parser, Debug)]
 #[command(name = "zing", version, about = "A modern HTTP download manager and client with segmented concurrent downloads, adaptive connections, and intelligent server probing.", long_about = None, disable_help_subcommand = true, disable_help_flag = true)]
 pub struct Args {
+    #[arg(skip)]
+    pub tui_presentation: zing_core::presentation::TaskPresentation,
     #[command(subcommand)]
     pub command: Option<Commands>,
 
@@ -515,6 +517,13 @@ pub enum Commands {
         layout: Option<String>,
         #[arg(long, help = "Keep the TUI open after successful downloads")]
         keep_open: bool,
+        #[arg(
+            long = "input-file",
+            short = 'F',
+            value_name = "FILE",
+            help = "Read URLs from file (one per line, # for comments)"
+        )]
+        input_file: Option<String>,
         #[arg(help = "URLs to download")]
         urls: Vec<String>,
 

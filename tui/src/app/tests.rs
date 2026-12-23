@@ -11,6 +11,7 @@ struct Stub {
     snap: Mutex<TaskSnapshot>,
     removed: AtomicBool,
     gate: Option<Arc<tokio::sync::Notify>>,
+    presentation: Mutex<zing_core::presentation::TaskPresentation>,
 }
 
 impl Stub {
@@ -19,7 +20,12 @@ impl Stub {
             state: Mutex::new(state),
             removed: AtomicBool::new(false),
             gate: None,
+            presentation: Mutex::new(Default::default()),
             snap: Mutex::new(TaskSnapshot {
+                phase: None,
+                connection_note: None,
+                rename_note: None,
+                resumed: false,
                 url: "https://example.com/file.bin".into(),
                 filename: filename.into(),
                 bytes_downloaded: 4 * 1024 * 1024,
@@ -68,6 +74,9 @@ impl Stub {
     }
 }
 impl TaskControl for Stub {
+    fn presentation(&self) -> zing_core::presentation::TaskPresentation {
+        self.presentation.lock().unwrap().clone()
+    }
     fn start(
         &self,
         _: broadcast::Receiver<()>,
@@ -110,6 +119,7 @@ impl TaskControl for Stub {
 
 fn app(tasks: &[Arc<Stub>]) -> TuiApp {
     let mut app = TuiApp::new(crate::TuiOptions {
+        session: Default::default(),
         daemon: false,
         tasks: tasks
             .iter()
@@ -807,4 +817,110 @@ fn no_color_keeps_task_text_and_selection_without_palette_styles() {
         assert_eq!(cell.bg, ratatui::style::Color::Reset);
     }
     assert!(capture(&app, 100, 30).contains("active.iso"));
+}
+
+#[test]
+fn batch_context_and_options_are_visible_and_scroll_at_all_supported_sizes() {
+    use zing_core::presentation::SettingSource;
+    let task = Stub::new(TaskUiStatus::Downloading, "active.iso");
+    task.presentation.lock().unwrap().add(
+        "connections",
+        "Connections",
+        "Fixed limit 8",
+        SettingSource::CommandLine,
+    );
+    task.presentation.lock().unwrap().add(
+        "max_download_rate",
+        "Speed limit",
+        "500.00 KiB/s",
+        SettingSource::Configuration,
+    );
+    for n in 0..20 {
+        task.presentation.lock().unwrap().add(
+            &format!("extra_{n}"),
+            &format!("Extra setting {n}"),
+            "Configured",
+            SettingSource::Default,
+        );
+    }
+    task.snap.lock().unwrap().connection_note =
+        Some("Range requests unavailable; using one connection".into());
+    let mut app = app(std::slice::from_ref(&task));
+    app.session = crate::SessionContext {
+        input_name: Some("batch.txt".into()),
+        initial_count: 10,
+        limit: Some(3),
+        limit_source: SettingSource::Configuration,
+        attached: false,
+    };
+    for layout in [
+        crate::layout::Preference::Classic,
+        crate::layout::Preference::Compact,
+        crate::layout::Preference::Inspector,
+    ] {
+        app.layout = layout;
+        for (width, height) in [(40, 20), (80, 24), (120, 36)] {
+            let screen = capture(&app, width, height);
+            if height >= 24 {
+                assert!(screen.contains("batch.txt"), "{screen}");
+            }
+            app.handle_key(KeyCode::Char('d'), KeyModifiers::NONE);
+            assert!(app.overlay == Overlay::Options);
+            let screen = capture(&app, width, height);
+            assert!(
+                screen.contains("Download options") && screen.contains("batch.txt"),
+                "{screen}"
+            );
+            app.handle_key(KeyCode::End, KeyModifiers::NONE);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            assert!(app.activity_scroll > 0 || height >= 36);
+            app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+            assert!(app.overlay == Overlay::None);
+        }
+    }
+    app.layout = crate::layout::Preference::Inspector;
+    let screen = capture(&app, 120, 36);
+    assert!(
+        screen.contains("ranges unavailable") && screen.contains("500.00 KiB/s"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn checksum_pending_or_unverified_never_starts_successful_auto_close() {
+    let task = Stub::new(TaskUiStatus::Done, "verified.iso");
+    let mut app = app(std::slice::from_ref(&task));
+    app.auto_close_delay = Some(Duration::from_secs(1));
+    for verification in [
+        "SHA-256 · pending",
+        "SHA-256 · Not verified",
+        "SHA-256 · Mismatch",
+    ] {
+        task.presentation.lock().unwrap().verification = Some(verification.into());
+        app.update_completion(Instant::now());
+        assert!(app.close_deadline.is_none());
+    }
+    task.presentation.lock().unwrap().verification = Some("SHA-256 · Verified".into());
+    app.update_completion(Instant::now());
+    assert!(app.close_deadline.is_some());
+}
+
+#[tokio::test]
+async fn activity_reports_engine_facts_once_instead_of_repeating_every_refresh() {
+    let task = Stub::new(TaskUiStatus::Downloading, "renamed.iso");
+    {
+        let mut snapshot = task.snap.lock().unwrap();
+        snapshot.rename_note = Some("Existing file renamed: renamed.iso".into());
+        snapshot.resumed = true;
+        snapshot.connection_note = Some("Range requests unavailable; using one connection".into());
+    }
+    let mut app = app(std::slice::from_ref(&task));
+    app.refresh().await;
+    app.refresh().await;
+    let text = app.logs.lines().join("\n");
+    assert_eq!(text.matches("Existing file renamed").count(), 1);
+    assert_eq!(text.matches("Resumed partial download").count(), 1);
+    assert_eq!(text.matches("Range requests unavailable").count(), 1);
+    assert!(text.contains("WARN:"));
 }

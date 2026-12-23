@@ -22,6 +22,47 @@ pub(super) fn render_header(
         frame.render_widget(Paragraph::new("Waiting for task information…"), area);
         return;
     };
+    if area.height >= 7 {
+        let details = entry.control.presentation();
+        let mut facts = Vec::new();
+        if let Some(rate) = details
+            .value("max_download_rate")
+            .filter(|rate| *rate != "Unlimited")
+        {
+            facts.push(format!("Limit {rate}"));
+        }
+        if let Some(value) = details.verification {
+            facts.push(value);
+        }
+        if facts.is_empty() {
+            if let Some(note) = snap
+                .connection_note
+                .as_ref()
+                .filter(|note| !note.starts_with("Range requests supported"))
+            {
+                facts.push(note.clone());
+            }
+        }
+        if facts.is_empty()
+            && entry.ui_status() == TaskUiStatus::Downloading
+            && snap.bytes_downloaded == 0
+        {
+            if let Some(phase) = &snap.phase {
+                facts.push(phase.clone());
+            }
+        }
+        if !facts.is_empty() {
+            frame.render_widget(
+                Line::from(truncate(&facts.join(" · "), area.width as usize))
+                    .style(Style::default().fg(Color::Gray)),
+                Rect {
+                    y: area.y + 1,
+                    height: 1,
+                    ..area
+                },
+            );
+        }
+    }
     let narrow = area.width < 44;
     let spacious = area.height >= 6 && !narrow;
     let gap = u16::from(spacious);
@@ -219,6 +260,36 @@ pub(super) fn render_detail_header(
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_else(|| "unknown".into());
     fields.push(("Source", host));
+    let details = entry.control.presentation();
+    if let Some(mode) = details.value("connections") {
+        let value = match snap.connection_note.as_deref() {
+            Some(note) if note.starts_with("Range requests unavailable") => {
+                "Single stream · ranges unavailable".into()
+            }
+            Some(note) if note.starts_with("Size unavailable") => {
+                "Single stream · unknown size".into()
+            }
+            Some(note) if note.starts_with("Small-file policy") => {
+                format!("{} · small-file policy", snap.connections.len())
+            }
+            _ => format!("{} · {}", snap.connections.len(), mode.to_lowercase()),
+        };
+        fields.push(("Connections", value));
+    }
+    if let Some(rate) = details
+        .value("max_download_rate")
+        .filter(|rate| *rate != "Unlimited")
+    {
+        fields.push(("Speed limit", rate.into()));
+    }
+    if let Some(verification) = &details.verification {
+        fields.push(("Verification", verification.clone()));
+    }
+    if entry.ui_status() == TaskUiStatus::Downloading && snap.bytes_downloaded == 0 {
+        if let Some(phase) = &snap.phase {
+            fields.insert(0, ("Phase", phase.clone()));
+        }
+    }
     fields.push(("Peak", human_speed(snap.peak_speed)));
     fields.push((
         "Blocks",

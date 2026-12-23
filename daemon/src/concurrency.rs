@@ -33,6 +33,10 @@ impl Limit {
             changed: Notify::new(),
         })
     }
+    pub fn current(&self) -> usize {
+        self.state.lock().unwrap().limit
+    }
+
     pub fn set(&self, limit: usize) {
         self.state.lock().unwrap().limit = limit;
         self.changed.notify_waiters();

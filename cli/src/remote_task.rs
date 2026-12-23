@@ -17,6 +17,7 @@ use crate::daemon_client;
 /// actions (pause/resume/remove) back to the daemon.
 pub struct RemoteTask {
     id: u64,
+    presentation: Mutex<zing_core::presentation::TaskPresentation>,
     label: Mutex<String>,
     url: String,
     last_snapshot: Mutex<Option<TaskSnapshot>>,
@@ -29,12 +30,17 @@ impl RemoteTask {
         let paused = initial_status == "Paused";
         Arc::new(Self {
             id,
+            presentation: Mutex::new(Default::default()),
             url,
             label: Mutex::new(label),
             last_snapshot: Mutex::new(None),
             last_status: Mutex::new(initial_status.to_string()),
             paused: Arc::new(AtomicBool::new(paused)),
         })
+    }
+
+    pub fn set_presentation(&self, presentation: zing_core::presentation::TaskPresentation) {
+        *self.presentation.lock().unwrap() = presentation;
     }
 
     fn apply_status(&self, status: &str) {
@@ -44,6 +50,9 @@ impl RemoteTask {
 }
 
 impl TaskControl for RemoteTask {
+    fn presentation(&self) -> zing_core::presentation::TaskPresentation {
+        self.presentation.lock().unwrap().clone()
+    }
     fn daemon_id(&self) -> Option<u64> {
         Some(self.id)
     }
@@ -61,6 +70,13 @@ impl TaskControl for RemoteTask {
         Box::pin(async move {
             match daemon_client::tell_status(self.id).await {
                 Ok(v) => {
+                    if let Ok(mut details) = serde_json::from_value::<
+                        zing_core::presentation::TaskPresentation,
+                    >(v["presentation"].clone())
+                    {
+                        details.preserve_sources(&self.presentation.lock().unwrap());
+                        *self.presentation.lock().unwrap() = details;
+                    }
                     let status = v
                         .get("status")
                         .and_then(|s| s.as_str())
@@ -104,6 +120,10 @@ impl TaskControl for RemoteTask {
                         })
                         .unwrap_or_default();
                     let snap = TaskSnapshot {
+                        phase: v["phase"].as_str().map(str::to_owned),
+                        connection_note: v["connection_note"].as_str().map(str::to_owned),
+                        rename_note: v["rename_note"].as_str().map(str::to_owned),
+                        resumed: v["resumed"].as_bool().unwrap_or(false),
                         url: v
                             .get("url")
                             .and_then(|x| x.as_str())
@@ -148,6 +168,10 @@ impl TaskControl for RemoteTask {
                             .unwrap()
                             .clone()
                             .unwrap_or_else(|| TaskSnapshot {
+                                phase: None,
+                                connection_note: None,
+                                rename_note: None,
+                                resumed: false,
                                 url: self.url.clone(),
                                 filename: self.label.lock().unwrap().clone(),
                                 bytes_downloaded: 0,
@@ -223,13 +247,12 @@ impl TaskControl for RemoteTask {
             return None;
         }
         // The daemon serializes TaskStatus::Failed(String) using Debug.
-        Some(
-            status
-                .strip_prefix("Failed(")
-                .and_then(|s| s.strip_suffix(')'))
-                .and_then(|s| serde_json::from_str::<String>(s).ok())
-                .unwrap_or_else(|| status.clone()),
-        )
+        let reason = status
+            .strip_prefix("Failed(")
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(|s| serde_json::from_str::<String>(s).ok())
+            .unwrap_or_else(|| status.clone());
+        Some(zing_core::presentation::redact_urls(&reason))
     }
 
     fn ui_status(&self) -> TaskUiStatus {

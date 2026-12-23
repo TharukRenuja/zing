@@ -938,7 +938,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     output::configure_colors();
-    options::apply_config(&mut args, &matches, &Config::load(None))?;
+    let config = Config::load(None);
+    options::apply_config(&mut args, &matches, &config)?;
+    args.tui_presentation = options::tui_presentation(&args, &matches, &config);
 
     // -v stands in for curl's verbose flag. zing's tracing is far more detailed
     // than a wire dump, so the flag raises the level rather than adding its own
@@ -1111,6 +1113,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             layout,
             keep_open,
             urls,
+            input_file,
             connections,
             dir,
             output,
@@ -1140,12 +1143,35 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             auto_file_renaming,
             allow_overwrite,
         }) => {
+            let command_details = args.tui_presentation.clone();
+            #[cfg(feature = "tui")]
+            if let Some(logs) = &logs {
+                if let Some(user) = &user {
+                    logs.hide_value(user);
+                    let credentials = if user.contains(':') {
+                        user.clone()
+                    } else {
+                        format!("{user}:")
+                    };
+                    logs.hide_value(&format!(
+                        "Basic {}",
+                        base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
+                    ));
+                }
+                for header in &header {
+                    if let Some((_, value)) = header.split_once(':') {
+                        logs.hide_value(value.trim());
+                    }
+                }
+            }
             #[cfg(not(feature = "tui"))]
             {
                 let _ = (
                     layout,
                     keep_open,
                     urls,
+                    input_file,
+                    command_details,
                     connections,
                     dir,
                     output,
@@ -1180,6 +1206,22 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             }
             #[cfg(feature = "tui")]
             {
+                let urls = options::expand_input(urls, input_file.as_deref()).await?;
+                let initial_count = urls.len();
+                let mut session = zing_tui::SessionContext {
+                    input_name: input_file
+                        .as_ref()
+                        .map(|path| zing_core::presentation::safe_text(progress::base_name(path))),
+                    initial_count,
+                    attached: urls.is_empty(),
+                    limit: Some(max_concurrent),
+                    limit_source: command_details
+                        .settings
+                        .iter()
+                        .find(|s| s.key == "max_concurrent")
+                        .map(|s| s.source.clone())
+                        .unwrap_or_default(),
+                };
                 use crate::remote_task::RemoteTask;
                 use std::sync::Arc;
                 use zing_core::downloader::{ConflictPolicy, DownloadTask};
@@ -1235,11 +1277,15 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
 
                 if daemon_ok {
                     tracing::debug!("zing daemon detected, TUI driving daemon tasks");
-                    daemon_client::set_max_concurrent(max_concurrent)
-                        .await
-                        .map_err(|e| {
-                            color_eyre::eyre::eyre!("Cannot apply download concurrency: {e}")
-                        })?;
+                    let explicit_limit =
+                        session.limit_source == zing_core::presentation::SettingSource::CommandLine;
+                    if !urls.is_empty() || explicit_limit {
+                        daemon_client::set_max_concurrent(max_concurrent)
+                            .await
+                            .map_err(|e| {
+                                color_eyre::eyre::eyre!("Cannot apply download concurrency: {e}")
+                            })?;
+                    }
 
                     let cfg = Config::load(None);
                     let download_dir =
@@ -1318,13 +1364,14 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                                         v.get("status").and_then(|s| s.as_str()).map(String::from)
                                     })
                                     .unwrap_or_else(|| "Pending".to_string());
-                                tasks.push(RemoteTask::with_status(
+                                let task = RemoteTask::with_status(
                                     id,
                                     url.clone(),
                                     label,
                                     &initial_status,
-                                )
-                                    as Arc<dyn TaskControl>);
+                                );
+                                task.set_presentation(command_details.clone());
+                                tasks.push(task as Arc<dyn TaskControl>);
                             }
                             Err(e) => {
                                 return Err(color_eyre::eyre::eyre!(
@@ -1341,6 +1388,16 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                             .map_err(|e| {
                                 color_eyre::eyre::eyre!("Cannot list daemon tasks: {e}")
                             })?;
+                        session.limit = current["max_concurrent"].as_u64().map(|n| n as usize).or(
+                            if explicit_limit {
+                                Some(max_concurrent)
+                            } else {
+                                None
+                            },
+                        );
+                        if !explicit_limit {
+                            session.limit_source = zing_core::presentation::SettingSource::Daemon;
+                        }
                         if let Some(items) = current["tasks"].as_array() {
                             for item in items {
                                 if let (Some(id), Some(url)) =
@@ -1358,9 +1415,11 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                         }
                     }
 
+                    let factory_details = command_details.clone();
                     let factory: TaskFactory = Arc::new(move |url: &str| {
                         let url = url.to_string();
                         let params = build_params(&url);
+                        let details = factory_details.clone();
                         Box::pin(async move {
                             let id = daemon_client::add_uri(params).await?;
                             let label = zing_core::filename::from_url(&url);
@@ -1371,16 +1430,17 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                                     v.get("status").and_then(|s| s.as_str()).map(String::from)
                                 })
                                 .unwrap_or_else(|| "Pending".to_string());
-                            Ok(
-                                RemoteTask::with_status(id, url.clone(), label, &initial_status)
-                                    as Arc<dyn TaskControl>,
-                            )
+                            let task =
+                                RemoteTask::with_status(id, url.clone(), label, &initial_status);
+                            task.set_presentation(details);
+                            Ok(task as Arc<dyn TaskControl>)
                         })
                     });
 
                     let logs = logs.expect("TUI command implies a log buffer");
                     let report = zing_tui::run(TuiOptions {
                         daemon: true,
+                        session,
                         tasks,
                         logs,
                         max_concurrent,
@@ -1530,16 +1590,18 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                     Ok(task)
                 };
 
+                let factory_details = command_details.clone();
                 let factory: TaskFactory = Arc::new(move |url: &str| {
                     let url = url.to_string();
                     let auth = auth_creds.clone();
                     let bt = build_task.clone();
+                    let details = factory_details.clone();
                     Box::pin(async move {
                         let task = bt(&url)?;
                         if let Some((u, p)) = auth {
                             task.set_auth_credentials(&u, &p).await;
                         }
-                        Ok(LocalTask::new(task) as Arc<dyn TaskControl>)
+                        Ok(LocalTask::with_presentation(task, details) as Arc<dyn TaskControl>)
                     })
                 });
 
@@ -1558,6 +1620,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 let logs = logs.expect("TUI command implies a log buffer");
                 let report = zing_tui::run(TuiOptions {
                     daemon: false,
+                    session,
                     tasks,
                     logs,
                     max_concurrent,
@@ -1590,28 +1653,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
         std::process::exit(2);
     }
 
-    // Load URLs from input file if provided
-    let urls = if let Some(ref path) = args.input_file {
-        let content = tokio::fs::read_to_string(path)
-            .await
-            .map_err(|e| color_eyre::eyre::eyre!("Cannot read input file '{}': {e}", path))?;
-        let mut urls = content
-            .lines()
-            .map(|l| l.split('#').next().unwrap_or("").trim())
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect::<Vec<_>>();
-        if !args.urls.is_empty() {
-            // Prepend CLI URLs (they should be first in line)
-            let mut all = args.urls.clone();
-            all.append(&mut urls);
-            all
-        } else {
-            urls
-        }
-    } else {
-        args.urls.clone()
-    };
+    let urls = options::expand_input(args.urls.clone(), args.input_file.as_deref()).await?;
 
     // -G folds the request data into each URL's query string.
     let mut urls = urls;

@@ -22,6 +22,7 @@ pub(crate) struct RenderState {
 
 pub(crate) struct ViewState<'a> {
     pub daemon: bool,
+    pub session: &'a crate::SessionContext,
     pub layout: layout::Preference,
     pub countdown: Option<u64>,
     pub input: Option<&'a str>,
@@ -46,7 +47,12 @@ pub(crate) fn render_unified(
     let count = entry
         .and_then(|e| e.snapshot.as_ref())
         .map_or(0, |s| s.connections.len());
-    let Some(rects) = layout::unified(area, view.input.is_some(), view.layout) else {
+    let Some(rects) = layout::unified_with_context(
+        area,
+        view.input.is_some(),
+        view.layout,
+        view.session.input_name.is_some() || view.session.attached,
+    ) else {
         frame.render_widget(
             Paragraph::new("Terminal too small: use at least 40 x 20").alignment(Alignment::Center),
             area,
@@ -56,7 +62,46 @@ pub(crate) fn render_unified(
     let connection_scroll = view
         .connection_scroll
         .min(count.saturating_sub(rects.connections.height.saturating_sub(3) as usize));
-    render_title(frame, rects.title, entries, view.daemon);
+    render_title(
+        frame,
+        Rect {
+            height: 1,
+            ..rects.title
+        },
+        entries,
+        view.daemon,
+    );
+    if rects.title.height > 1 {
+        let source = if let Some(name) = &view.session.input_name {
+            format!("Batch: {name} · {} loaded", view.session.initial_count)
+        } else {
+            "Viewing existing daemon tasks".into()
+        };
+        let limit = match view.session.limit {
+            Some(0) => "Limit: unlimited".into(),
+            Some(n) => format!("Limit: {n} simultaneous"),
+            None => "Limit: not reported".into(),
+        };
+        let row = Rect {
+            y: rects.title.y + 1,
+            height: 1,
+            ..rects.title
+        };
+        let [left, right] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(limit.len() as u16)])
+                .areas(row);
+        frame.render_widget(
+            Line::from(truncate(&source, left.width.saturating_sub(1) as usize))
+                .style(Style::default().fg(Color::Gray)),
+            left,
+        );
+        frame.render_widget(
+            Line::from(limit)
+                .right_aligned()
+                .style(Style::default().fg(Color::Gray)),
+            right,
+        );
+    }
     if let Some(entry) = entry {
         if view.layout == layout::Preference::Inspector && area.width >= 100 {
             let outer = rects.header.union(rects.connections);
@@ -160,14 +205,7 @@ pub(crate) fn render_unified(
     let mut activity_scroll = view.activity_scroll;
     if view.overlay != Overlay::None {
         let activity = activity_content(logs, entry);
-        activity_scroll = render_overlay(
-            frame,
-            area,
-            &activity,
-            view.overlay,
-            view.daemon,
-            view.activity_scroll,
-        );
+        activity_scroll = render_overlay(frame, area, &activity, entry, view);
     }
     RenderState {
         connection_scroll,
@@ -559,7 +597,7 @@ fn render_footer(frame: &mut Frame, area: Rect, entry: Option<&Entry>, view: &Vi
             _ => "",
         };
         format!(
-            "j/k {pause}{}o keep ? help q {exit}",
+            "j/k {pause}{}d options o keep ? help q {exit}",
             if view.can_add { "a add " } else { "" }
         )
     } else {
@@ -570,7 +608,7 @@ fn render_footer(frame: &mut Frame, area: Rect, entry: Option<&Entry>, view: &Vi
             _ => "",
         };
         format!(
-            "j/k select {pause}{}v view o keep l logs ? help q {exit}",
+            "j/k select {pause}{}v view d options o keep l logs ? help q {exit}",
             if view.can_add { "a add  " } else { "" }
         )
     };
@@ -592,7 +630,7 @@ fn render_footer(frame: &mut Frame, area: Rect, entry: Option<&Entry>, view: &Vi
         &text
     };
     let keys = [
-        "j/k", "p", "P", "a", "s", "v", "o", "l", "?", "q", "R", "Enter", "Esc",
+        "j/k", "p", "P", "a", "s", "v", "o", "l", "?", "q", "R", "Enter", "Esc", "d",
     ];
     let spans = text
         .split_inclusive(' ')
@@ -628,10 +666,13 @@ fn render_overlay(
     frame: &mut Frame,
     area: Rect,
     logs: &[String],
-    overlay: Overlay,
-    daemon: bool,
-    scroll: usize,
+    entry: Option<&Entry>,
+    view: &ViewState<'_>,
 ) -> usize {
+    let overlay = view.overlay;
+    let daemon = view.daemon;
+    let scroll = view.activity_scroll;
+    let session = view.session;
     let [_, popup, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
@@ -645,6 +686,8 @@ fn render_overlay(
             format!("j/k scroll  l/Esc close  q {exit}")
         } else if overlay == Overlay::Activity {
             format!("↑/↓ scroll  PgUp/PgDn page  Home oldest  End latest  l/Esc close  q {exit}")
+        } else if overlay == Overlay::Options {
+            format!("↑/↓ scroll  PgUp/PgDn page  d/Esc close  q {exit}")
         } else {
             format!("?/Esc close  q {exit}")
         }),
@@ -655,6 +698,8 @@ fn render_overlay(
         .borders(Borders::ALL)
         .title(if overlay == Overlay::Activity {
             " Activity · arrows scroll · l/Esc close "
+        } else if overlay == Overlay::Options {
+            " Download options · d/Esc close "
         } else {
             " Help · ?/Esc close "
         });
@@ -662,8 +707,122 @@ fn render_overlay(
     frame.render_widget(block, popup);
     if overlay == Overlay::Activity {
         activity::render_logs(frame, inner, logs, scroll)
+    } else if overlay == Overlay::Options {
+        let mut rows = vec![Line::from(if session.attached {
+            "Session: viewing daemon tasks"
+        } else if session.input_name.is_some() {
+            "Session: URL-file batch"
+        } else {
+            "Session: command-line URLs"
+        })];
+        if let Some(name) = &session.input_name {
+            rows.push(Line::from(format!("Input file: {name}")));
+        }
+        let limit = session
+            .limit
+            .map(|n| {
+                if n == 0 {
+                    "Unlimited".into()
+                } else {
+                    n.to_string()
+                }
+            })
+            .unwrap_or_else(|| "Not reported".into());
+        rows.push(Line::from(format!(
+            "Simultaneous downloads: {limit} ({})",
+            session.limit_source.label()
+        )));
+        rows.push(Line::from(""));
+        if let Some(entry) = entry {
+            rows.push(
+                Line::from(format!("Selected: {}", entry.label()))
+                    .style(Style::default().add_modifier(Modifier::BOLD)),
+            );
+            if let Some(snapshot) = &entry.snapshot {
+                rows.push(Line::from(format!(
+                    "Saving to: {}",
+                    zing_core::presentation::safe_text(&snapshot.filename)
+                )));
+                rows.push(Line::from(format!(
+                    "Phase: {}",
+                    if entry.ui_status() == TaskUiStatus::Downloading
+                        && snapshot.bytes_downloaded > 0
+                    {
+                        "transferring"
+                    } else {
+                        match entry.ui_status() {
+                            TaskUiStatus::Queued => "queued",
+                            TaskUiStatus::Done => "complete",
+                            TaskUiStatus::Paused => "paused",
+                            TaskUiStatus::Stopped => "stopped",
+                            TaskUiStatus::Failed => "failed",
+                            _ => snapshot.phase.as_deref().unwrap_or("not reported"),
+                        }
+                    }
+                )));
+                if let Some(note) = &snapshot.connection_note {
+                    rows.push(Line::from(note.clone()));
+                }
+            }
+            let details = entry.control.presentation();
+            let verification = details.verification.clone().unwrap_or_else(|| {
+                if details.settings.is_empty() {
+                    "Not reported".into()
+                } else {
+                    "Not configured".into()
+                }
+            });
+            if details.settings.is_empty() {
+                rows.push(Line::from("Settings were not reported by this task."));
+            }
+            for setting in details.settings {
+                if inner.width >= 90 {
+                    rows.push(Line::from(vec![
+                        Span::raw(format!("{:<24}{:<28}", setting.label, setting.value)),
+                        Span::styled(setting.source.label(), Style::default().fg(Color::Gray)),
+                    ]));
+                } else {
+                    rows.push(Line::from(format!("{}: {}", setting.label, setting.value)));
+                    rows.push(
+                        Line::from(format!("  {}", setting.source.label()))
+                            .style(Style::default().fg(Color::Gray)),
+                    );
+                }
+            }
+            rows.push(Line::from(format!("Verification: {}", verification)));
+        } else {
+            rows.push(Line::from("No selected download."));
+        }
+        rows.push(Line::from(""));
+        rows.push(Line::from(
+            "Settings describe the current task. Existing transfers are not changed here.",
+        ));
+        rows.push(Line::from(
+            "Credentials, cookie values, header values, and hook commands are hidden.",
+        ));
+        let visual_rows: usize = rows
+            .iter()
+            .map(|row| row.width().max(1).div_ceil(inner.width.max(1) as usize))
+            .sum();
+        let scroll = scroll.min(visual_rows.saturating_sub(inner.height as usize));
+        frame.render_widget(
+            Paragraph::new(rows)
+                .wrap(Wrap { trim: false })
+                .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+            inner,
+        );
+        scroll
     } else {
-        frame.render_widget(Paragraph::new("j/k or arrows  Select download\np / Space      Pause or resume selected\nP              Pause or resume all active\n[ / ]          Scroll connections\na              Add HTTP(S) URL\nv              Cycle layout (session only)\no              Keep open after completion (any time)\nx / s          Stop selected; retain partial file\nr              Remove from list (confirmation)\nR              Retry selected (requires URL factory)\nl              Show recent activity\n?              Show help\nEsc            Close input, confirmation, or overlay\nq / Ctrl+C     Quit and retain resumable downloads"),inner);
+        let help="j/k or arrows  Select download\np / Space      Pause or resume selected\nP              Pause or resume all active\n[ / ]          Scroll connections\na              Add HTTP(S) URL\nv              Cycle layout (session only)\no              Keep open after completion (any time)\nx / s          Stop selected; retain partial file\nr              Remove from list (confirmation)\nR              Retry selected (requires URL factory)\nl              Show recent activity\nd              Show effective options and their sources\n?              Show help\nEsc            Close input, confirmation, or overlay\nq / Ctrl+C     EXIT_ACTION";
+        let help = help.replace(
+            "EXIT_ACTION",
+            if daemon {
+                "Detach; daemon downloads continue"
+            } else {
+                "Quit and save resumable downloads"
+            },
+        );
+        frame.render_widget(Paragraph::new(help), inner);
         0
     }
 }

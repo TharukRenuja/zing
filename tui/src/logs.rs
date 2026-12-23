@@ -13,6 +13,7 @@ use tracing_subscriber::fmt::MakeWriter;
 pub struct LogBuffer {
     inner: Arc<Mutex<VecDeque<String>>>,
     max_lines: usize,
+    secrets: Arc<Mutex<Vec<String>>>,
 }
 
 impl LogBuffer {
@@ -20,7 +21,21 @@ impl LogBuffer {
         Self {
             inner: Arc::new(Mutex::new(VecDeque::new())),
             max_lines,
+            secrets: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn hide_value(&self, value: &str) {
+        if !value.is_empty() {
+            self.secrets.lock().unwrap().push(value.into());
+        }
+    }
+    fn sanitize(&self, line: &str) -> String {
+        let mut line = line.to_owned();
+        for secret in self.secrets.lock().unwrap().iter() {
+            line = line.replace(secret, "[hidden]");
+        }
+        zing_core::presentation::redact_urls(&line)
     }
 
     /// Copy of the captured lines, oldest first.
@@ -42,7 +57,7 @@ impl LogBuffer {
         if guard.len() >= self.max_lines {
             guard.pop_front();
         }
-        guard.push_back(line.into());
+        guard.push_back(self.sanitize(&line.into()));
     }
 }
 
@@ -58,7 +73,7 @@ impl io::Write for LogBuffer {
             if guard.len() >= self.max_lines {
                 guard.pop_front();
             }
-            guard.push_back(trimmed.to_string());
+            guard.push_back(self.sanitize(trimmed));
         }
         Ok(buf.len())
     }
@@ -73,5 +88,26 @@ impl<'w> MakeWriter<'w> for LogBuffer {
 
     fn make_writer(&'w self) -> Self::Writer {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn both_application_and_tracing_lines_hide_known_secrets_and_signed_urls() {
+        let mut logs = LogBuffer::new(10);
+        logs.hide_value("Bearer TOPSECRET");
+        logs.push("INFO: Authorization: Bearer TOPSECRET");
+        io::Write::write_all(
+            &mut logs,
+            b"WARN: https://user:password@example.com/path?token=SIGNED\n",
+        )
+        .unwrap();
+        let text = logs.lines().join("\n");
+        for secret in ["TOPSECRET", "password", "SIGNED"] {
+            assert!(!text.contains(secret));
+        }
+        assert!(text.contains("example.com"));
     }
 }

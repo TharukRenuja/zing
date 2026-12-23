@@ -527,7 +527,9 @@ async fn handle_list(_params: Option<Value>, manager: &TaskManager) -> RpcRespon
 
     RpcResponse {
         id: None,
-        result: Some(serde_json::json!({ "tasks": task_list })),
+        result: Some(
+            serde_json::json!({ "tasks": task_list, "max_concurrent": manager.max_concurrent() }),
+        ),
         error: None,
     }
 }
@@ -847,11 +849,27 @@ async fn handle_tell_status(params: Option<Value>, manager: &TaskManager) -> Rpc
         .unwrap_or(0);
 
     match manager.get_task(id).await {
-        Some(task) => RpcResponse {
-            id: None,
-            result: Some(task_to_json(&task)),
-            error: None,
-        },
+        Some(task) => {
+            let mut value = task_to_json(&task);
+            let mut details = task_presentation(&task);
+            let limit = manager.max_concurrent();
+            details.add(
+                "max_concurrent",
+                "Simultaneous downloads",
+                if limit == 0 {
+                    "Unlimited".into()
+                } else {
+                    limit.to_string()
+                },
+                zing_core::presentation::SettingSource::Daemon,
+            );
+            value["presentation"] = serde_json::to_value(details).unwrap();
+            RpcResponse {
+                id: None,
+                result: Some(value),
+                error: None,
+            }
+        }
         None => RpcResponse {
             id: None,
             result: None,
@@ -861,6 +879,200 @@ async fn handle_tell_status(params: Option<Value>, manager: &TaskManager) -> Rpc
             }),
         },
     }
+}
+
+fn task_presentation(
+    t: &crate::task_manager::TaskInfo,
+) -> zing_core::presentation::TaskPresentation {
+    use zing_core::human::{binary_bytes, binary_speed};
+    use zing_core::presentation::{SettingSource, TaskPresentation};
+    let mut p = TaskPresentation::default();
+    let mut add = |key, label, value| p.add(key, label, value, SettingSource::Daemon);
+    add(
+        "connections",
+        "Connections",
+        t.max_connections
+            .map(|n| format!("Fixed limit {n}"))
+            .unwrap_or_else(|| "Adaptive".into()),
+    );
+    add(
+        "max_download_rate",
+        "Speed limit",
+        if t.max_download_rate == 0 {
+            "Unlimited".into()
+        } else {
+            binary_speed(t.max_download_rate)
+        },
+    );
+    add("retry", "Retries", t.opts.retry_count.to_string());
+    add(
+        "retry_wait",
+        "Retry wait",
+        format!("{} ms", t.opts.retry_wait_ms),
+    );
+    add(
+        "connect_timeout",
+        "Connect timeout",
+        format!("{} s", t.opts.connect_timeout_secs),
+    );
+    add(
+        "max_time",
+        "Transfer timeout",
+        format!("{} s", t.opts.max_time_secs),
+    );
+    add(
+        "file_conflicts",
+        "File conflicts",
+        if t.allow_overwrite || !t.auto_file_renaming {
+            "Overwrite"
+        } else {
+            "Rename"
+        }
+        .into(),
+    );
+    add(
+        "content_disposition",
+        "Server filename",
+        if t.opts.use_cd { "Enabled" } else { "Disabled" }.into(),
+    );
+    add(
+        "proxy",
+        "Proxy",
+        t.proxy_url
+            .as_deref()
+            .map(zing_core::presentation::host_only)
+            .unwrap_or_else(|| "None".into()),
+    );
+    add("mirror", "Mirrors", t.mirrors.len().to_string());
+    add("header", "Request headers", t.headers.len().to_string());
+    let authentication = if t.opts.digest {
+        "Digest configured"
+    } else if t
+        .headers
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+    {
+        "Configured"
+    } else {
+        "None"
+    };
+    add("user", "Authentication", authentication.into());
+    add(
+        "load_cookies",
+        "Cookie input",
+        if t.opts.load_cookies.is_some() {
+            "File configured"
+        } else if t
+            .headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+        {
+            "Header configured"
+        } else {
+            "None"
+        }
+        .into(),
+    );
+    add(
+        "save_cookies",
+        "Cookie output",
+        if t.opts.save_cookies.is_some() {
+            "File configured"
+        } else {
+            "None"
+        }
+        .into(),
+    );
+    add(
+        "insecure",
+        "TLS verification",
+        if t.insecure { "Disabled" } else { "Enabled" }.into(),
+    );
+    add(
+        "cert",
+        "Client certificate",
+        if t.opts.cert_path.is_some() {
+            "Configured"
+        } else {
+            "None"
+        }
+        .into(),
+    );
+    add(
+        "user_agent",
+        "User-Agent",
+        if t.opts.user_agent.is_some() {
+            "Custom"
+        } else {
+            "Default"
+        }
+        .into(),
+    );
+    add(
+        "max_filesize",
+        "Size limit",
+        if t.max_filesize == 0 {
+            "Unlimited".into()
+        } else {
+            binary_bytes(t.max_filesize)
+        },
+    );
+    add(
+        "end_game",
+        "End-game",
+        if t.end_game { "Enabled" } else { "Disabled" }.into(),
+    );
+    add(
+        "throttle_reprobe",
+        "Speed re-probe",
+        if t.throttle_reprobe {
+            "Enabled"
+        } else {
+            "Disabled"
+        }
+        .into(),
+    );
+    if t.bw_schedule.is_some() {
+        add("bwlimit", "Bandwidth schedule", "Configured".into());
+    }
+    add(
+        "low_speed_limit",
+        "Low-speed limit",
+        if t.low_speed_limit == 0 {
+            "Disabled".into()
+        } else {
+            binary_speed(t.low_speed_limit)
+        },
+    );
+    add(
+        "save_interval",
+        "Resume save interval",
+        format!("{} s", t.save_interval_secs),
+    );
+    add(
+        "hooks",
+        "Completion/error hooks",
+        if t.on_download_complete.is_some() || t.on_download_error.is_some() {
+            "Configured"
+        } else {
+            "None"
+        }
+        .into(),
+    );
+    p.verification = t.checksum.as_ref().map(|hash| {
+        let algorithm = match hash.len() {
+            32 => "MD5",
+            40 => "SHA-1",
+            64 => "SHA-256",
+            128 => "SHA-512",
+            _ => "Checksum",
+        };
+        format!(
+            "{algorithm} · {}",
+            t.verification.as_deref().unwrap_or("pending")
+        )
+    });
+    p
 }
 
 fn task_to_json(t: &crate::task_manager::TaskInfo) -> Value {
@@ -890,6 +1102,11 @@ fn task_to_json(t: &crate::task_manager::TaskInfo) -> Value {
         "completed_blocks": t.completed_blocks,
         "total_blocks": t.total_blocks,
         "category": t.category,
+        "presentation": task_presentation(t),
+        "phase": t.phase,
+        "connection_note": t.connection_note,
+        "rename_note": t.rename_note,
+        "resumed": t.resumed,
     })
 }
 
@@ -901,6 +1118,42 @@ mod tests {
     use tokio::sync::broadcast;
 
     const TEST_TOKEN: &str = "test-token";
+    #[tokio::test]
+    async fn reported_options_are_safe_task_specific_and_do_not_claim_verification() {
+        let mgr = TaskManager::with_max_concurrent(1);
+        let (shutdown, _) = broadcast::channel(4);
+        let response = handle_request(
+            make_req(
+                "zing.addUri",
+                Some(json!({
+                    "url":"http://127.0.0.1:9/file","filename":"file.bin","paused":true,
+                    "proxy":"http://alice:PROXYSECRET@proxy.example.com:8080",
+                    "headers":["Authorization: Bearer HEADERSECRET","Cookie: session=COOKIESECRET"],
+                    "checksum":"a".repeat(64),"retry":7,"connections":8,
+                })),
+            ),
+            TEST_TOKEN,
+            &mgr,
+            &shutdown,
+        )
+        .await;
+        let id = response.result.unwrap()["id"].as_u64().unwrap();
+        let response = handle_request(
+            make_req("zing.tellStatus", Some(json!({"id":id}))),
+            TEST_TOKEN,
+            &mgr,
+            &shutdown,
+        )
+        .await;
+        let details = &response.result.unwrap()["presentation"];
+        let text = serde_json::to_string(details).unwrap();
+        for secret in ["PROXYSECRET", "HEADERSECRET", "COOKIESECRET", "alice"] {
+            assert!(!text.contains(secret));
+        }
+        assert_eq!(details["verification"], "SHA-256 · pending");
+        assert!(text.contains("Fixed limit 8") && text.contains("proxy.example.com"));
+        assert!(!text.contains("Verified"));
+    }
 
     fn make_req(method: &str, params: Option<Value>) -> RpcRequest {
         RpcRequest {

@@ -40,6 +40,10 @@ pub trait TaskControl: Send + Sync {
     fn is_paused(&self) -> bool;
     fn ui_status(&self) -> TaskUiStatus;
 
+    fn presentation(&self) -> zing_core::presentation::TaskPresentation {
+        Default::default()
+    }
+
     fn daemon_id(&self) -> Option<u64> {
         None
     }
@@ -51,6 +55,7 @@ pub trait TaskControl: Send + Sync {
 
 /// In-process task driven by the TUI's own runtime.
 pub struct LocalTask {
+    presentation: zing_core::presentation::TaskPresentation,
     task: Arc<DownloadTask>,
     flags: Arc<EntryFlags>,
 }
@@ -68,12 +73,26 @@ impl LocalTask {
     pub fn new(task: Arc<DownloadTask>) -> Arc<Self> {
         Arc::new(Self {
             task,
+            presentation: Default::default(),
+            flags: Arc::new(EntryFlags::default()),
+        })
+    }
+    pub fn with_presentation(
+        task: Arc<DownloadTask>,
+        presentation: zing_core::presentation::TaskPresentation,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            task,
+            presentation,
             flags: Arc::new(EntryFlags::default()),
         })
     }
 }
 
 impl TaskControl for LocalTask {
+    fn presentation(&self) -> zing_core::presentation::TaskPresentation {
+        self.presentation.clone()
+    }
     fn start(
         &self,
         shutdown: broadcast::Receiver<()>,
@@ -155,7 +174,12 @@ impl TaskControl for LocalTask {
     }
 
     fn failure_reason(&self) -> Option<String> {
-        self.flags.error.lock().unwrap().clone()
+        self.flags
+            .error
+            .lock()
+            .unwrap()
+            .as_deref()
+            .map(zing_core::presentation::redact_urls)
     }
 
     fn ui_status(&self) -> TaskUiStatus {

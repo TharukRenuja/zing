@@ -13,6 +13,10 @@ use zing_core::util::run_hook;
 
 /// Keep RPC/session metadata in sync with the core's authoritative file path.
 fn update_snapshot(t: &mut TaskInfo, snap: &TaskSnapshot) {
+    t.phase = snap.phase.clone();
+    t.connection_note = snap.connection_note.clone();
+    t.rename_note = snap.rename_note.clone();
+    t.resumed = snap.resumed;
     if !snap.filename.is_empty() {
         t.filename = snap.filename.clone();
     }
@@ -188,6 +192,11 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone)]
 pub struct TaskInfo {
+    pub phase: Option<String>,
+    pub connection_note: Option<String>,
+    pub rename_note: Option<String>,
+    pub resumed: bool,
+    pub verification: Option<String>,
     pub id: TaskId,
     pub url: String,
     pub filename: String,
@@ -312,6 +321,10 @@ impl TaskManager {
         let mgr = Self::new();
         mgr.concurrency.set(max_concurrent);
         mgr
+    }
+
+    pub fn max_concurrent(&self) -> usize {
+        self.concurrency.current()
     }
 
     pub async fn set_max_concurrent(&self, max_concurrent: usize) {
@@ -467,6 +480,11 @@ impl TaskManager {
         let opts = opts.clone();
 
         let info = TaskInfo {
+            phase: None,
+            connection_note: None,
+            rename_note: None,
+            resumed: false,
+            verification: None,
             id,
             url: url.to_string(),
             filename: filename.to_string(),
@@ -532,6 +550,11 @@ impl TaskManager {
         };
 
         let info = TaskInfo {
+            phase: None,
+            connection_note: None,
+            rename_note: None,
+            resumed: false,
+            verification: None,
             id,
             url: entry.url.clone(),
             filename: entry.filename.clone(),
@@ -791,9 +814,11 @@ impl TaskManager {
                                         let path = std::path::Path::new(&t.filename);
                                         match zing_core::checksum::verify_file(path, chk) {
                                             Ok(true) => {
+                                                t.verification = Some("Verified".into());
                                                 tracing::info!("Checksum: OK ({chk})");
                                             }
                                             Ok(false) => {
+                                                t.verification = Some("Mismatch".into());
                                                 let err =
                                                     format!("Checksum mismatch: expected {chk}");
                                                 t.status = TaskStatus::Failed(err.clone());
@@ -803,6 +828,7 @@ impl TaskManager {
                                                 });
                                             }
                                             Err(e) => {
+                                                t.verification = Some("Not verified".into());
                                                 tracing::warn!(
                                                     "Checksum verification skipped: {e}"
                                                 );

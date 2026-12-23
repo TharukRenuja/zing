@@ -29,7 +29,17 @@ pub struct ExitTask {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SessionContext {
+    pub input_name: Option<String>,
+    pub initial_count: usize,
+    pub attached: bool,
+    pub limit: Option<usize>,
+    pub limit_source: zing_core::presentation::SettingSource,
+}
+
 pub struct TuiOptions {
+    pub session: SessionContext,
     /// Closing the UI detaches from daemon-owned downloads.
     pub daemon: bool,
     pub layout: layout::Preference,

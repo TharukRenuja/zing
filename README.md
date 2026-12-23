@@ -435,6 +435,15 @@ the same transfer statuses as the CLI. Run `zing tui` without URLs to attach to
 existing daemon tasks. TUI sizes and speeds use binary units (`KiB`, `MiB`), and
 `NO_COLOR` disables its palette as well as CLI styling.
 
+Use `zing tui -F urls.txt` to load the same URL-list format as CLI mode. Batch
+sessions show the input filename and simultaneous-download limit. Press `d` for
+a read-only options view with effective settings and their origin (command line,
+saved configuration, default, UI policy, or daemon task). Relevant limits and
+verification status appear with the selected download, while activity records
+state transitions, resumed transfers, resolved filenames, and server restrictions.
+Credentials and header/cookie values are not included in the options view;
+activity URLs hide credentials and signed parameters. Opening an existing daemon
+queue preserves its concurrency limit unless `--max-concurrent` is explicit.
 
 <details>
 <summary>Log to file instead of stderr</summary>
