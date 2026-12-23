@@ -18,9 +18,36 @@ pub fn human_speed(bytes_per_sec: u64) -> String {
     format!("{}/s", human_bytes(bytes_per_sec))
 }
 
+/// Binary units shared by interactive interfaces and CLI progress summaries.
+pub fn binary_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    while value >= 1024.0 && unit < units.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.2} {}", units[unit])
+}
+pub fn binary_speed(bytes: u64) -> String {
+    format!("{}/s", binary_bytes(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_units_match_progress_and_preserve_byte_counts() {
+        assert_eq!(binary_bytes(0), "0 B");
+        assert_eq!(binary_bytes(1023), "1023 B");
+        assert_eq!(binary_bytes(1024), "1.00 KiB");
+        assert_eq!(binary_bytes(1024 * 1024), "1.00 MiB");
+        assert_eq!(binary_speed(1024), "1.00 KiB/s");
+    }
 
     #[test]
     fn test_human_bytes() {

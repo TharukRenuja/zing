@@ -425,6 +425,16 @@ stdout. `--quiet` hides live progress while retaining the final outcome.
 Ctrl+C in standalone mode saves partial downloads and resume state before exiting.
 When connected to the daemon, Ctrl+C detaches the CLI display and leaves downloads
 running; use `zing task pause ID` to pause a daemon transfer.
+Both modes clear the live display before printing ordered results. Daemon-owned
+transfers are labelled **Running in background** or **Queued in background**
+with their task IDs; exiting the view never pauses them automatically.
+
+The TUI shows its ownership mode and uses `q quit & save` in standalone mode or
+`q detach` when connected to the daemon. After restoring the terminal, it prints
+the same transfer statuses as the CLI. Run `zing tui` without URLs to attach to
+existing daemon tasks. TUI sizes and speeds use binary units (`KiB`, `MiB`), and
+`NO_COLOR` disables its palette as well as CLI styling.
+
 
 <details>
 <summary>Log to file instead of stderr</summary>

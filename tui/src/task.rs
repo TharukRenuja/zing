@@ -40,6 +40,10 @@ pub trait TaskControl: Send + Sync {
     fn is_paused(&self) -> bool;
     fn ui_status(&self) -> TaskUiStatus;
 
+    fn daemon_id(&self) -> Option<u64> {
+        None
+    }
+
     fn failure_reason(&self) -> Option<String> {
         None
     }
@@ -79,12 +83,20 @@ impl TaskControl for LocalTask {
         let task = Arc::clone(&self.task);
         let mut shutdown = shutdown;
         Some(tokio::spawn(async move {
+            let mut interrupted = shutdown.resubscribe();
+            if !matches!(
+                shutdown.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ) {
+                return;
+            }
             // Wait for a concurrency permit, but stay responsive to shutdown so
             // quitting the TUI never blocks behind queued tasks.
             let _permit = if let Some(ref s) = sem {
                 let permit = tokio::select! {
-                    permit = s.acquire() => permit.ok(),
+                    biased;
                     _ = shutdown.recv() => None,
+                    permit = s.acquire() => permit.ok(),
                 };
                 match permit {
                     Some(permit) => Some(permit),
@@ -98,6 +110,12 @@ impl TaskControl for LocalTask {
             };
             flags.started.store(true, Ordering::Release);
             let res = task.run_with_shutdown(shutdown).await;
+            if matches!(
+                interrupted.try_recv(),
+                Ok(()) | Err(broadcast::error::TryRecvError::Lagged(_))
+            ) {
+                flags.stopped.store(true, Ordering::Release);
+            }
             if let Err(error) = &res {
                 *flags.error.lock().unwrap() = Some(format!("{error:#}"));
                 tracing::error!(%error, "Download failed");

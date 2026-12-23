@@ -1,6 +1,4 @@
-use crate::progress::{
-    print_below_bars, terminal_width, without_progress, BarDisplay, ProgressView,
-};
+use crate::progress::{terminal_width, without_progress, BarDisplay, ProgressView};
 mod args;
 mod config;
 mod daemon_client;
@@ -1336,6 +1334,30 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                         }
                     }
 
+                    // With no new URLs, attach to the daemon's existing queue.
+                    if urls.is_empty() {
+                        let current = daemon_client::send_request("zing.list", None)
+                            .await
+                            .map_err(|e| {
+                                color_eyre::eyre::eyre!("Cannot list daemon tasks: {e}")
+                            })?;
+                        if let Some(items) = current["tasks"].as_array() {
+                            for item in items {
+                                if let (Some(id), Some(url)) =
+                                    (item["id"].as_u64(), item["url"].as_str())
+                                {
+                                    tasks.push(RemoteTask::with_status(
+                                        id,
+                                        url.into(),
+                                        item["filename"].as_str().unwrap_or(url).into(),
+                                        item["status"].as_str().unwrap_or("Pending"),
+                                    )
+                                        as Arc<dyn TaskControl>);
+                                }
+                            }
+                        }
+                    }
+
                     let factory: TaskFactory = Arc::new(move |url: &str| {
                         let url = url.to_string();
                         let params = build_params(&url);
@@ -1357,7 +1379,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                     });
 
                     let logs = logs.expect("TUI command implies a log buffer");
-                    if let Err(e) = zing_tui::run(TuiOptions {
+                    let report = zing_tui::run(TuiOptions {
+                        daemon: true,
                         tasks,
                         logs,
                         max_concurrent,
@@ -1366,9 +1389,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                         auto_close_delay,
                     })
                     .await
-                    {
-                        return Err(color_eyre::eyre::eyre!("{e}"));
-                    }
+                    .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+                    output::print_lines(&output::tui_lines(&report, true), false);
                     return Ok(());
                 }
 
@@ -1534,7 +1556,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                 }
 
                 let logs = logs.expect("TUI command implies a log buffer");
-                if let Err(e) = zing_tui::run(TuiOptions {
+                let report = zing_tui::run(TuiOptions {
+                    daemon: false,
                     tasks,
                     logs,
                     max_concurrent,
@@ -1543,9 +1566,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
                     auto_close_delay,
                 })
                 .await
-                {
-                    return Err(color_eyre::eyre::eyre!("{e}"));
-                }
+                .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+                output::print_lines(&output::tui_lines(&report, false), false);
                 return Ok(());
             }
         }
@@ -1666,7 +1688,8 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
         let save_cookies = options::daemon_path(args.save_cookies.as_deref())?;
         let download_dir_str = download_dir.to_string_lossy().to_string();
 
-        let mut handles = Vec::new();
+        let mut handles = tokio::task::JoinSet::new();
+        let mut summaries = Vec::new();
         let mut effective_headers = build_headers(&args);
         for url_str in &urls {
             if args.netrc {
@@ -1695,7 +1718,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
         daemon_client::set_max_concurrent(args.max_concurrent)
             .await
             .map_err(|e| color_eyre::eyre::eyre!("Cannot apply download concurrency: {e}"))?;
-        let mut daemon_ids: Vec<u64> = Vec::new();
+
         for url_str in &urls {
             let params = serde_json::json!({
                 "url": url_str,
@@ -1751,34 +1774,58 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
             match daemon_client::send_request("zing.addUri", Some(params)).await {
                 Ok(resp) => {
                     let id = resp.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                    daemon_ids.push(id);
+
+                    let summary = Arc::new(std::sync::Mutex::new(
+                        daemon_client::RemoteSummary::new(id, url_str.clone()),
+                    ));
+                    summaries.push(summary.clone());
                     let name = zing_core::filename::from_url(url_str);
                     let pt = progress_type;
                     let display = Arc::clone(&display);
-                    handles.push(tokio::spawn(async move {
-                        let done = daemon_client::subscribe_and_show_progress(
-                            stream, id, pt, &display, name,
+                    handles.spawn(async move {
+                        let _ = daemon_client::subscribe_and_show_progress(
+                            stream, id, pt, &display, name, &summary,
                         )
                         .await;
-                        if let Some(done) = done {
-                            print_daemon_summary(&done, pt);
-                        }
-                    }));
+                    });
                 }
                 Err(e) => tracing::error!("Daemon error: {e}"),
             }
         }
-        // Detach the display cleanly; daemon-owned downloads continue running.
-        tokio::select! {
-            _ = async {for handle in &mut handles {let _=handle.await;}}=>{},
-            _ = tokio::signal::ctrl_c()=>{
-                for handle in &handles {handle.abort();}
-                for handle in handles {let _=handle.await;}
-                display.lock().unwrap_or_else(|e|e.into_inner()).finish_all();
-                drop(display);
-                eprintln!("{} — still downloading in the daemon ({})\n  zing task list        check progress\n  zing task pause <id>  pause a transfer",output::paint("Detached",output::Role::Warning),daemon_ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", "));
+        daemon_client::finish_display_listeners(&mut handles, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+        display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish_all();
+        drop(display);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut reports = Vec::new();
+        for summary in summaries {
+            let mut report = summary.lock().unwrap().clone();
+            match tokio::time::timeout_at(
+                deadline,
+                daemon_client::send_request(
+                    "zing.tellStatus",
+                    Some(serde_json::json!({"id":report.id})),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(value)) => report.apply_status(&value),
+                _ => {
+                    report.status = "Unknown".into();
+                    report.error = Some("cannot refresh daemon status".into());
+                }
             }
+            reports.push(report);
         }
+        output::print_lines(
+            &output::remote_lines(&reports),
+            matches!(progress_type, ProgressType::Bar),
+        );
         return Ok(());
     }
 
@@ -2329,22 +2376,7 @@ async fn run(args: Args, logs: LogHandle) -> Result<()> {
     if let Some(h) = bar_handle {
         h.await??;
     }
-    // The live display is gone: plain stderr writes cannot be padded,
-    // wrapped or repositioned by a subsequent progress frame.
-    if !result_lines.is_empty() {
-        if matches!(progress_type, ProgressType::Bar) {
-            // Ctrl+C may have echoed on the current row while the display
-            // was winding down. Clear that row before the single separator.
-            let terminal = console::Term::stderr();
-            if terminal.is_term() {
-                let _ = terminal.clear_line();
-            }
-        }
-        eprintln!();
-        for line in result_lines {
-            eprintln!("{line}");
-        }
-    }
+    output::print_lines(&result_lines, matches!(progress_type, ProgressType::Bar));
 
     if failed > 0 {
         // Every failure has already been reported, so exit here rather than
@@ -3331,23 +3363,6 @@ fn pad_visible(s: &str, width: usize) -> String {
         s.to_string()
     } else {
         format!("{s}{}", " ".repeat(width - vlen))
-    }
-}
-
-/// The completion line for a task driven by the daemon. Same shape as the
-/// standalone summary, sourced from the daemon's `TaskCompleted` event.
-fn print_daemon_summary(done: &daemon_client::Completion, progress: ProgressType) {
-    for line in output::completion(
-        &done.filename,
-        done.total_bytes,
-        std::time::Duration::from_secs_f64(done.duration_secs),
-        None,
-    ) {
-        if progress == ProgressType::Bar {
-            print_below_bars(&line);
-        } else {
-            eprintln!("{line}");
-        }
     }
 }
 

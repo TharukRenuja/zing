@@ -22,7 +22,16 @@ pub type TaskFactory = Arc<
         + Sync,
 >;
 
+pub struct ExitTask {
+    pub id: Option<u64>,
+    pub status: task::TaskUiStatus,
+    pub snapshot: Option<zing_core::downloader::TaskSnapshot>,
+    pub error: Option<String>,
+}
+
 pub struct TuiOptions {
+    /// Closing the UI detaches from daemon-owned downloads.
+    pub daemon: bool,
     pub layout: layout::Preference,
     pub auto_close_delay: Option<std::time::Duration>,
     /// Tasks to display and drive. The TUI spawns each task's run loop.
@@ -35,7 +44,7 @@ pub struct TuiOptions {
     pub factory: Option<TaskFactory>,
 }
 
-pub async fn run(opts: TuiOptions) -> Result<()> {
+pub async fn run(opts: TuiOptions) -> Result<Vec<ExitTask>> {
     install_panic_hook();
     let mut terminal = match ratatui::try_init() {
         Ok(t) => t,
@@ -45,7 +54,10 @@ pub async fn run(opts: TuiOptions) -> Result<()> {
     };
     let result = {
         let mut app = app::TuiApp::new(opts);
-        app.run(&mut terminal).await
+        match app.run(&mut terminal).await {
+            Ok(()) => Ok(app.exit_report().await),
+            Err(error) => Err(error),
+        }
     };
     ratatui::restore();
     result

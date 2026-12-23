@@ -110,6 +110,7 @@ impl TaskControl for Stub {
 
 fn app(tasks: &[Arc<Stub>]) -> TuiApp {
     let mut app = TuiApp::new(crate::TuiOptions {
+        daemon: false,
         tasks: tasks
             .iter()
             .map(|t| t.clone() as Arc<dyn TaskControl>)
@@ -120,6 +121,7 @@ fn app(tasks: &[Arc<Stub>]) -> TuiApp {
         auto_close_delay: None,
         factory: None,
     });
+    app.no_color = false;
     for (entry, task) in app.entries.iter_mut().zip(tasks) {
         entry.snapshot = Some(task.snap.lock().unwrap().clone());
     }
@@ -211,11 +213,11 @@ fn speed_is_immediately_left_of_eta_and_right_aligned() {
         let line = screen.lines().find(|l| l.contains("ETA 4s")).unwrap();
         assert!(
             line.trim_end_matches([' ', '│'])
-                .ends_with("1.0 MB/s  ETA 4s"),
+                .ends_with("1.00 MiB/s  ETA 4s"),
             "{line}"
         );
         assert!(
-            line.find("1.0 MB/s").unwrap() >= width as usize - 25,
+            line.find("1.00 MiB/s").unwrap() >= width as usize - 25,
             "{line}"
         );
     }
@@ -589,7 +591,7 @@ fn classic_groups_peak_before_blocks_and_keeps_equal_lower_panels() {
         .find(|l| l.contains("Blocks 64/128"))
         .unwrap();
     assert!(technical.contains("example.com"));
-    assert!(technical.contains("Peak 2.0 MB/s   Blocks 64/128"));
+    assert!(technical.contains("Peak 2.00 MiB/s   Blocks 64/128"));
     let technical_index = screen
         .lines()
         .position(|line| line.contains("Blocks 64/128"))
@@ -634,10 +636,10 @@ fn mode_presentations_have_distinct_details_and_preserve_compact_table() {
                 assert!(screen.contains("Destination"));
                 let row = screen
                     .lines()
-                    .find(|l| l.contains("Active") && l.contains("4.0 MB / 8.0 MB"))
+                    .find(|l| l.contains("Active") && l.contains("4.00 MiB / 8.00 MiB"))
                     .unwrap();
-                assert!(row.find("Active") < row.find("4.0 MB"));
-                assert!(row.find("4.0 MB") < row.find("50.0%"));
+                assert!(row.find("Active") < row.find("4.00 MiB"));
+                assert!(row.find("4.00 MiB") < row.find("50.0%"));
             }
             _ => {}
         }
@@ -716,11 +718,11 @@ fn detail_values_share_a_left_edge_and_destination_is_last() {
                     .find(value)
                     .unwrap()
             };
-            let edge = field_value("Downloaded", "4.0 MB / 8.0 MB");
+            let edge = field_value("Downloaded", "4.00 MiB / 8.00 MiB");
             for (label, value) in [
                 ("Source", "example.com"),
-                ("Speed", "1.0 MB/s"),
-                ("Peak", "2.0 MB/s"),
+                ("Speed", "1.00 MiB/s"),
+                ("Peak", "2.00 MiB/s"),
                 ("Blocks", "64/128"),
             ] {
                 assert_eq!(
@@ -775,4 +777,34 @@ fn inspector_selection_fills_both_rows_including_empty_columns() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn daemon_exit_report_keeps_tasks_running_and_footer_explains_detach() {
+    let task = Stub::new(TaskUiStatus::Downloading, "background.bin");
+    let mut app = app(std::slice::from_ref(&task));
+    app.daemon = true;
+    let screen = capture(&app, 100, 30);
+    assert!(
+        screen.contains("daemon") && screen.contains("q detach"),
+        "{screen}"
+    );
+    app.shutdown_tasks().await;
+    let report = app.exit_report().await;
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].status, TaskUiStatus::Downloading);
+    assert_eq!(task.ui_status(), TaskUiStatus::Downloading);
+}
+
+#[test]
+fn no_color_keeps_task_text_and_selection_without_palette_styles() {
+    let mut app = app(&[Stub::new(TaskUiStatus::Downloading, "active.iso")]);
+    app.no_color = true;
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    for cell in &terminal.backend().buffer().content {
+        assert_eq!(cell.fg, ratatui::style::Color::Reset);
+        assert_eq!(cell.bg, ratatui::style::Color::Reset);
+    }
+    assert!(capture(&app, 100, 30).contains("active.iso"));
 }

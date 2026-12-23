@@ -41,7 +41,7 @@ pub fn paint_stdout(text: &str, role: Role) -> String {
     )
 }
 pub fn bytes(value: u64) -> String {
-    indicatif::HumanBytes(value).to_string()
+    zing_core::human::binary_bytes(value)
 }
 pub fn speed(value: u64) -> String {
     format!("{}/s", bytes(value))
@@ -176,9 +176,204 @@ where
     }
 }
 
+pub fn transfer_progress(downloaded: u64, total: Option<u64>) -> String {
+    match total.filter(|n| *n > 0) {
+        Some(total) => format!(
+            "{} / {} · {:.1}%",
+            bytes(downloaded),
+            bytes(total),
+            (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+        ),
+        None => bytes(downloaded),
+    }
+}
+
+pub fn status_line(label: &str, role: Role, name: &str, suffix: &str) -> String {
+    let name = url::Url::parse(name)
+        .ok()
+        .map(|url| {
+            format!(
+                "{}{}",
+                &url[url::Position::BeforeHost..url::Position::AfterPort],
+                url.path()
+            )
+        })
+        .unwrap_or_else(|| name.to_owned());
+    let budget = crate::progress::terminal_width().saturating_sub(
+        console::measure_text_width(label) + console::measure_text_width(suffix) + 2,
+    );
+    format!(
+        "{} {}{suffix}",
+        paint(label, role),
+        crate::progress::truncate_name(&name, budget)
+    )
+}
+
+pub fn print_lines(lines: &[String], clear_echo: bool) {
+    if lines.is_empty() {
+        return;
+    }
+    if clear_echo {
+        let terminal = console::Term::stderr();
+        if terminal.is_term() {
+            let _ = terminal.clear_line();
+        }
+    }
+    eprintln!();
+    for line in lines {
+        eprintln!("{line}");
+    }
+}
+
+pub fn remote_lines(tasks: &[crate::daemon_client::RemoteSummary]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for queued in [false, true] {
+        let group: Vec<_> = tasks
+            .iter()
+            .filter(|task| task.queued() == queued)
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        if queued && !lines.is_empty() {
+            lines.push(String::new());
+        }
+        for task in group {
+            lines.extend(task.lines());
+        }
+    }
+    let unfinished = tasks.iter().filter(|task| task.unfinished()).count();
+    if unfinished > 0 {
+        lines.push(String::new());
+        lines.push(format!(
+            "{} · {unfinished} unfinished tasks",
+            paint("Detached", Role::Warning)
+        ));
+        lines.push("View: zing task list · Open: zing tui · Pause: zing task pause <id>".into());
+    }
+    lines
+}
+
+#[cfg(feature = "tui")]
+pub fn tui_lines(tasks: &[zing_tui::ExitTask], daemon: bool) -> Vec<String> {
+    use zing_tui::task::TaskUiStatus as Status;
+    if daemon {
+        let summaries: Vec<_> = tasks
+            .iter()
+            .map(|task| {
+                let snapshot = task.snapshot.as_ref();
+                let mut summary = crate::daemon_client::RemoteSummary::new(
+                    task.id.unwrap_or(0),
+                    snapshot.map(|s| s.url.clone()).unwrap_or_default(),
+                );
+                summary.filename = snapshot
+                    .map(|s| s.filename.clone())
+                    .unwrap_or_else(|| "Task".into());
+                summary.status = if snapshot.is_none() {
+                    "Unknown"
+                } else {
+                    match task.status {
+                        Status::Queued => "Pending",
+                        Status::Paused => "Paused",
+                        Status::Done => "Completed",
+                        Status::Failed => "Failed",
+                        Status::Stopped => "Stopped",
+                        Status::Downloading => "Downloading",
+                    }
+                }
+                .into();
+                summary.downloaded = snapshot.map_or(0, |s| s.bytes_downloaded);
+                summary.total = snapshot.map(|s| s.total_bytes);
+                summary.error = task.error.clone();
+                summary
+            })
+            .collect();
+        return remote_lines(&summaries);
+    }
+    let mut lines = Vec::new();
+    for queued in [false, true] {
+        let group: Vec<_> = tasks
+            .iter()
+            .filter(|t| (t.status == Status::Queued) == queued)
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        if queued && !lines.is_empty() {
+            lines.push(String::new());
+        }
+        for task in group {
+            let Some(snapshot) = &task.snapshot else {
+                lines.push(status_line(
+                    "? Status unavailable",
+                    Role::Warning,
+                    "Task",
+                    "",
+                ));
+                continue;
+            };
+            match task.status {
+                Status::Queued => lines.push(not_started(&snapshot.url)),
+                Status::Paused | Status::Downloading => lines.push(paused(
+                    &snapshot.filename,
+                    snapshot.bytes_downloaded,
+                    Some(snapshot.total_bytes),
+                )),
+                Status::Done => lines.push(status_line(
+                    "✓ Complete",
+                    Role::Success,
+                    crate::progress::base_name(&snapshot.filename),
+                    &format!(" — {}", bytes(snapshot.bytes_downloaded)),
+                )),
+                Status::Stopped => lines.push(status_line(
+                    "■ Stopped",
+                    Role::Muted,
+                    crate::progress::base_name(&snapshot.filename),
+                    &format!(
+                        " — {}",
+                        transfer_progress(snapshot.bytes_downloaded, Some(snapshot.total_bytes))
+                    ),
+                )),
+                Status::Failed => lines.push(status_line(
+                    "✗ Failed",
+                    Role::Error,
+                    crate::progress::base_name(&snapshot.filename),
+                    &format!(" — {}", task.error.as_deref().unwrap_or("download failed")),
+                )),
+            }
+        }
+    }
+    lines
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_summary_groups_queue_last_and_counts_only_unfinished_tasks() {
+        use crate::daemon_client::RemoteSummary;
+        let mut done = RemoteSummary::new(1, "https://example.com/done".into());
+        done.apply_status(
+            &serde_json::json!({"status":"Completed","filename":"done.bin","downloaded":1024}),
+        );
+        let queued = RemoteSummary::new(2, "https://example.com/encoded-token".into());
+        let mut active = RemoteSummary::new(3, "https://example.com/active".into());
+        active.apply_status(&serde_json::json!({"status":"Downloading","filename":"active.bin","downloaded":1024,"total_bytes":4096}));
+        let lines = remote_lines(&[done, queued, active]);
+        let text = console::strip_ansi_codes(&lines.join("\n")).into_owned();
+        assert!(text.find("Complete").unwrap() < text.find("Running in background").unwrap());
+        assert!(
+            text.find("Running in background").unwrap()
+                < text.find("Queued in background").unwrap()
+        );
+        let queue = lines
+            .iter()
+            .position(|line| line.contains("Queued in background"))
+            .unwrap();
+        assert!(lines[queue - 1].is_empty());
+        assert!(text.contains("Detached · 2 unfinished tasks"));
+        assert!(text.contains("#1") && text.contains("#2") && text.contains("#3"));
+    }
+
     #[test]
     fn statuses_have_color_but_neutral_names_and_readable_plain_text() {
         assert_eq!(styled("file.pdf", Role::Bold, false), "file.pdf");

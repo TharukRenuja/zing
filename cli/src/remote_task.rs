@@ -44,6 +44,9 @@ impl RemoteTask {
 }
 
 impl TaskControl for RemoteTask {
+    fn daemon_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
     fn start(
         &self,
         _shutdown: broadcast::Receiver<()>,

@@ -71,6 +71,9 @@ struct AddJob {
 }
 
 pub struct TuiApp {
+    daemon: bool,
+    no_color: bool,
+    exit_statuses: Vec<TaskUiStatus>,
     layout: crate::layout::Preference,
     auto_close_delay: Option<Duration>,
     close_deadline: Option<Instant>,
@@ -101,6 +104,9 @@ impl TuiApp {
             Some(Arc::new(tokio::sync::Semaphore::new(opts.max_concurrent)))
         };
         let mut app = Self {
+            daemon: opts.daemon,
+            no_color: std::env::var_os("NO_COLOR").is_some(),
+            exit_statuses: Vec::new(),
             layout: opts.layout,
             auto_close_delay: opts.auto_close_delay,
             close_deadline: None,
@@ -186,6 +192,11 @@ impl TuiApp {
         );
         self.connection_scroll = rendered.connection_scroll;
         self.activity_scroll = rendered.activity_scroll;
+        if self.no_color {
+            for cell in &mut frame.buffer_mut().content {
+                cell.set_style(ratatui::style::Style::reset());
+            }
+        }
     }
 
     fn view(&self) -> widgets::ViewState<'_> {
@@ -194,6 +205,7 @@ impl TuiApp {
             InputMode::AddUrl { buffer, error } => (Some(buffer.as_str()), error.as_deref()),
         };
         widgets::ViewState {
+            daemon: self.daemon,
             layout: self.layout,
             countdown: self.close_deadline.map(|d| {
                 d.saturating_duration_since(Instant::now())
@@ -272,6 +284,7 @@ impl TuiApp {
     }
 
     async fn shutdown_tasks(&mut self) {
+        self.exit_statuses = self.entries.iter().map(Entry::ui_status).collect();
         let _ = self.shutdown_tx.send(());
         if let Some(job) = self.add_job.take() {
             job.handle.abort();
@@ -295,6 +308,31 @@ impl TuiApp {
                 handle.abort();
             }
         }
+    }
+
+    pub async fn exit_report(&mut self) -> Vec<crate::ExitTask> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut report = Vec::new();
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            let snapshot = tokio::time::timeout_at(deadline, entry.control.snapshot())
+                .await
+                .ok()
+                .or_else(|| entry.snapshot.clone());
+            let mut status = entry.ui_status();
+            if !self.daemon
+                && status == TaskUiStatus::Stopped
+                && self.exit_statuses.get(index) != Some(&TaskUiStatus::Stopped)
+            {
+                status = TaskUiStatus::Paused;
+            }
+            report.push(crate::ExitTask {
+                id: entry.control.daemon_id(),
+                status,
+                snapshot,
+                error: entry.control.failure_reason(),
+            });
+        }
+        report
     }
 
     fn update_completion(&mut self, now: Instant) {

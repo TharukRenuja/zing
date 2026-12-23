@@ -35,18 +35,6 @@ pub fn without_progress<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Print a human status through the active display, or directly to stderr
-/// when progress is hidden. The display owns all cursor positioning.
-pub fn print_below_bars(line: &str) {
-    let display = progress_display().try_lock().ok().and_then(|g| g.clone());
-    match display {
-        Some(mp) if !mp.is_hidden() => {
-            let _ = mp.println(line);
-        }
-        _ => eprintln!("{line}"),
-    }
-}
-
 /// How much of the layout fits in the current terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarLayout {
@@ -296,7 +284,9 @@ impl BarDisplay {
         let layout = self.layout;
         let width = self.width;
         let entry = self.bars.entry(id).or_insert_with(|| {
-            let bar = self.mp.add(ProgressBar::new(0));
+            let bar = ProgressBar::hidden();
+            bar.set_style(bar_style_unknown(layout));
+            let bar = self.mp.add(bar);
             bar.enable_steady_tick(std::time::Duration::from_millis(100));
             Entry {
                 bar,
@@ -477,6 +467,7 @@ impl BarDisplay {
     /// torn down, and the task is marked finished so late progress frames cannot
     /// redraw over it. The lines go through the display rather than straight to
     /// stderr, because only the display knows how many rows its bars are holding.
+    #[cfg(test)]
     pub fn print_final(&mut self, id: u64, lines: &[String]) {
         self.finished.insert(id);
         if let Some(entry) = self.bars.remove(&id) {

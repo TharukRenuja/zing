@@ -5,7 +5,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Clear, Gauge, Padding, Paragraph, Row, Table, Wrap,
 };
 use ratatui::Frame;
-use zing_core::human::{human_bytes, human_speed};
+use zing_core::human::{binary_bytes as human_bytes, binary_speed as human_speed};
 
 use crate::app::{Entry, Overlay};
 use crate::layout;
@@ -21,6 +21,7 @@ pub(crate) struct RenderState {
 }
 
 pub(crate) struct ViewState<'a> {
+    pub daemon: bool,
     pub layout: layout::Preference,
     pub countdown: Option<u64>,
     pub input: Option<&'a str>,
@@ -55,7 +56,7 @@ pub(crate) fn render_unified(
     let connection_scroll = view
         .connection_scroll
         .min(count.saturating_sub(rects.connections.height.saturating_sub(3) as usize));
-    render_title(frame, rects.title, entries);
+    render_title(frame, rects.title, entries, view.daemon);
     if let Some(entry) = entry {
         if view.layout == layout::Preference::Inspector && area.width >= 100 {
             let outer = rects.header.union(rects.connections);
@@ -159,8 +160,14 @@ pub(crate) fn render_unified(
     let mut activity_scroll = view.activity_scroll;
     if view.overlay != Overlay::None {
         let activity = activity_content(logs, entry);
-        activity_scroll =
-            render_overlay(frame, area, &activity, view.overlay, view.activity_scroll);
+        activity_scroll = render_overlay(
+            frame,
+            area,
+            &activity,
+            view.overlay,
+            view.daemon,
+            view.activity_scroll,
+        );
     }
     RenderState {
         connection_scroll,
@@ -179,7 +186,7 @@ fn activity_content(logs: &[String], entry: Option<&Entry>) -> Vec<String> {
 fn status(status: TaskUiStatus) -> (&'static str, Color) {
     match status {
         TaskUiStatus::Queued => ("Queued", Color::Gray),
-        TaskUiStatus::Downloading => ("Active", Color::Green),
+        TaskUiStatus::Downloading => ("Active", Color::Cyan),
         TaskUiStatus::Paused => ("Paused", Color::Yellow),
         TaskUiStatus::Done => ("Complete", Color::Green),
         TaskUiStatus::Failed => ("Failed", Color::Red),
@@ -187,13 +194,21 @@ fn status(status: TaskUiStatus) -> (&'static str, Color) {
     }
 }
 
-fn render_title(frame: &mut Frame, area: Rect, entries: &[Entry]) {
+fn render_title(frame: &mut Frame, area: Rect, entries: &[Entry], daemon: bool) {
     let [brand, counts] =
-        Layout::horizontal([Constraint::Length(15), Constraint::Fill(1)]).areas(area);
+        Layout::horizontal([Constraint::Length(25), Constraint::Fill(1)]).areas(area);
     frame.render_widget(
         Line::from(vec![
             Span::styled("zing ", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(env!("CARGO_PKG_VERSION")),
+            Span::styled(
+                if daemon {
+                    " · daemon"
+                } else {
+                    " · standalone"
+                },
+                Style::default().fg(Color::Gray),
+            ),
         ]),
         brand,
     );
@@ -529,8 +544,9 @@ fn render_input(frame: &mut Frame, area: Rect, input: &str, error: Option<&str>)
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, entry: Option<&Entry>, view: &ViewState<'_>) {
+    let exit = if view.daemon { "detach" } else { "quit & save" };
     let text = if let Some(seconds) = view.countdown {
-        format!("Complete · closing in {seconds}s · o stay open · q quit")
+        format!("Complete · closing in {seconds}s · o stay open · q {exit}")
     } else if view.input.is_some() {
         view.input_error.unwrap_or("Enter add · Esc cancel").into()
     } else if view.confirm_remove {
@@ -543,7 +559,7 @@ fn render_footer(frame: &mut Frame, area: Rect, entry: Option<&Entry>, view: &Vi
             _ => "",
         };
         format!(
-            "j/k {pause}{}o keep ? help q quit",
+            "j/k {pause}{}o keep ? help q {exit}",
             if view.can_add { "a add " } else { "" }
         )
     } else {
@@ -554,9 +570,26 @@ fn render_footer(frame: &mut Frame, area: Rect, entry: Option<&Entry>, view: &Vi
             _ => "",
         };
         format!(
-            "j/k select {pause}{}v view o keep l logs ? help q quit",
+            "j/k select {pause}{}v view o keep l logs ? help q {exit}",
             if view.can_add { "a add  " } else { "" }
         )
+    };
+    let show_exit = view.input.is_none() && !view.confirm_remove;
+    let (body, exit_area) = if show_exit {
+        let [body, exit_area] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length((exit.len() + 2) as u16),
+        ])
+        .areas(area);
+        (body, Some(exit_area))
+    } else {
+        (area, None)
+    };
+    let suffix = format!(" q {exit}");
+    let text = if show_exit {
+        text.strip_suffix(&suffix).unwrap_or(&text)
+    } else {
+        &text
     };
     let keys = [
         "j/k", "p", "P", "a", "s", "v", "o", "l", "?", "q", "R", "Enter", "Esc",
@@ -574,7 +607,21 @@ fn render_footer(frame: &mut Frame, area: Rect, entry: Option<&Entry>, view: &Vi
             Span::styled(part, style)
         })
         .collect::<Vec<_>>();
-    frame.render_widget(Line::from(spans), area);
+    frame.render_widget(Line::from(spans), body);
+    if let Some(area) = exit_area {
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(
+                    "q ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(exit, Style::default().fg(Color::Gray)),
+            ]),
+            area,
+        );
+    }
 }
 
 fn render_overlay(
@@ -582,6 +629,7 @@ fn render_overlay(
     area: Rect,
     logs: &[String],
     overlay: Overlay,
+    daemon: bool,
     scroll: usize,
 ) -> usize {
     let [_, popup, footer] = Layout::vertical([
@@ -591,13 +639,14 @@ fn render_overlay(
     ])
     .areas(area);
     frame.render_widget(Clear, footer);
+    let exit = if daemon { "detach" } else { "quit & save" };
     frame.render_widget(
         Line::from(if overlay == Overlay::Activity && area.width < 64 {
-            "j/k scroll  l/Esc close  q quit"
+            format!("j/k scroll  l/Esc close  q {exit}")
         } else if overlay == Overlay::Activity {
-            "↑/↓ scroll  PgUp/PgDn page  Home oldest  End latest  l/Esc close  q quit"
+            format!("↑/↓ scroll  PgUp/PgDn page  Home oldest  End latest  l/Esc close  q {exit}")
         } else {
-            "?/Esc close  q quit"
+            format!("?/Esc close  q {exit}")
         }),
         footer,
     );
