@@ -5,6 +5,7 @@
 //! the same [`BarDisplay`] so the two paths cannot drift apart.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use indicatif::{MultiProgress, ProgressBar};
@@ -187,45 +188,82 @@ pub fn truncate_name(name: &str, max: usize) -> String {
     format!("{head}...{}", tail.concat())
 }
 
-/// indicatif relies on the reported width matching the terminal's real width:
-/// it wraps lines by padding each to exactly that width.
+/// Leave two columns free for the terminal's Ctrl+C echo, and turn the
+/// reported width into real line breaks ourselves. indicatif 0.18.6 formats
+/// each line to the reported width and relies on terminal wrapping between
+/// them; since the physical terminal is wider, it has to be told where the
+/// line ends instead.
 #[derive(Debug)]
-struct ProgressTerminal(console::Term);
+struct ProgressTerminal {
+    term: console::Term,
+    col: AtomicU16,
+}
+
+impl ProgressTerminal {
+    fn new(term: console::Term) -> Self {
+        Self {
+            term,
+            col: AtomicU16::new(0),
+        }
+    }
+}
+
 impl indicatif::TermLike for ProgressTerminal {
     fn width(&self) -> u16 {
-        self.0.size().1.max(1)
+        self.term.size().1.saturating_sub(2).max(1)
     }
     fn height(&self) -> u16 {
-        self.0.size().0
+        self.term.size().0
     }
     fn move_cursor_up(&self, n: usize) -> std::io::Result<()> {
-        self.0.move_cursor_up(n)
+        self.term.move_cursor_up(n)
     }
     fn move_cursor_down(&self, n: usize) -> std::io::Result<()> {
-        self.0.move_cursor_down(n)
+        self.term.move_cursor_down(n)
     }
     fn move_cursor_right(&self, n: usize) -> std::io::Result<()> {
-        self.0.move_cursor_right(n)
+        self.term.move_cursor_right(n)
     }
     fn move_cursor_left(&self, n: usize) -> std::io::Result<()> {
-        self.0.move_cursor_left(n)
+        self.term.move_cursor_left(n)
     }
     fn write_line(&self, s: &str) -> std::io::Result<()> {
-        self.0.write_line(s)
+        if !s.is_empty() {
+            self.write_str(s)?;
+        }
+        self.term.write_str("\r\n")?;
+        self.col.store(0, Ordering::Relaxed);
+        Ok(())
     }
     fn write_str(&self, s: &str) -> std::io::Result<()> {
-        self.0.write_str(s)
+        if s.is_empty() {
+            return Ok(());
+        }
+        if s == "\r" {
+            self.col.store(0, Ordering::Relaxed);
+            return self.term.write_str(s);
+        }
+        let width = self.width();
+        if self.col.load(Ordering::Relaxed) >= width {
+            self.term.write_str("\r\n")?;
+            self.col.store(0, Ordering::Relaxed);
+        }
+        self.term.write_str(s)?;
+        let added = console::measure_text_width(s).min(u16::MAX as usize) as u16;
+        let col = self
+            .col
+            .load(Ordering::Relaxed)
+            .saturating_add(added)
+            .min(width);
+        self.col.store(col, Ordering::Relaxed);
+        Ok(())
     }
     fn clear_line(&self) -> std::io::Result<()> {
-        self.0.clear_line()
+        self.col.store(0, Ordering::Relaxed);
+        self.term.clear_line()
     }
     fn flush(&self) -> std::io::Result<()> {
-        self.0.flush()?;
-        // indicatif pads the last line to the full width, leaving the cursor in
-        // the pending-wrap state. A terminal-echoed ^C would trigger that wrap
-        // and shift the next redraw/cleanup down a row, leaving a stale bar line.
-        // Carriage return cancels pending wrap without moving off the row.
-        self.0.write_str("\r")
+        self.term.flush()
     }
 }
 
@@ -260,13 +298,13 @@ impl BarDisplay {
     pub fn new() -> Self {
         let terminal = console::Term::stderr();
         let target = if terminal.is_term() {
-            indicatif::ProgressDrawTarget::term_like(Box::new(ProgressTerminal(terminal)))
+            indicatif::ProgressDrawTarget::term_like(Box::new(ProgressTerminal::new(terminal)))
         } else {
             indicatif::ProgressDrawTarget::hidden()
         };
         let mp = Arc::new(MultiProgress::with_draw_target(target));
         publish(&mp);
-        let width = terminal_width();
+        let width = terminal_width().saturating_sub(2).max(1);
         Self {
             mp,
             bars: HashMap::new(),
@@ -347,7 +385,7 @@ impl BarDisplay {
             return;
         }
         // Re-read the width every tick so a resize is picked up live.
-        let now = terminal_width();
+        let now = terminal_width().saturating_sub(2).max(1);
         if now != self.width {
             self.width = now;
             self.layout = BarLayout::for_width(now);
