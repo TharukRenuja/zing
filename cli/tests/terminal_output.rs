@@ -321,7 +321,11 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
             "width {width}:\n{screen}\nRAWTAlL={:?}",
             &raw[raw.len().saturating_sub(2500)..]
         );
-        assert!(!screen.contains(" blocks  ·  "), "stale heading:\n{screen}");
+        assert!(
+            !screen.contains(" blocks  ·  "),
+            "stale heading:\n{screen}\nRAWTAlL={:?}",
+            &raw[raw.len().saturating_sub(4000)..]
+        );
         if !queued {
             let positions = [if mixed { "fast" } else { "one" }, "two", "three"]
                 .map(|name| screen.find(&format!("©-{name}.bin")).unwrap());
