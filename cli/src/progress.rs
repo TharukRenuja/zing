@@ -187,12 +187,13 @@ pub fn truncate_name(name: &str, max: usize) -> String {
     format!("{head}...{}", tail.concat())
 }
 
-/// Leave room for the terminal driver's two-character Ctrl+C echo.
+/// indicatif relies on the reported width matching the terminal's real width:
+/// it wraps lines by padding each to exactly that width.
 #[derive(Debug)]
 struct ProgressTerminal(console::Term);
 impl indicatif::TermLike for ProgressTerminal {
     fn width(&self) -> u16 {
-        self.0.size().1.saturating_sub(2).max(1)
+        self.0.size().1.max(1)
     }
     fn height(&self) -> u16 {
         self.0.size().0
@@ -219,7 +220,12 @@ impl indicatif::TermLike for ProgressTerminal {
         self.0.clear_line()
     }
     fn flush(&self) -> std::io::Result<()> {
-        self.0.flush()
+        self.0.flush()?;
+        // indicatif pads the last line to the full width, leaving the cursor in
+        // the pending-wrap state. A terminal-echoed ^C would trigger that wrap
+        // and shift the next redraw/cleanup down a row, leaving a stale bar line.
+        // Carriage return cancels pending wrap without moving off the row.
+        self.0.write_str("\r")
     }
 }
 
@@ -260,7 +266,7 @@ impl BarDisplay {
         };
         let mp = Arc::new(MultiProgress::with_draw_target(target));
         publish(&mp);
-        let width = terminal_width().saturating_sub(2).max(1);
+        let width = terminal_width();
         Self {
             mp,
             bars: HashMap::new(),
@@ -341,7 +347,7 @@ impl BarDisplay {
             return;
         }
         // Re-read the width every tick so a resize is picked up live.
-        let now = terminal_width().saturating_sub(2).max(1);
+        let now = terminal_width();
         if now != self.width {
             self.width = now;
             self.layout = BarLayout::for_width(now);
