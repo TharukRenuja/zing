@@ -125,7 +125,7 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
         .unwrap();
         let mut master_fd = 0;
         let mut slave_fd = 0;
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: 40,
             ws_col: width,
             ws_xpixel: 0,
@@ -137,8 +137,8 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
                     &mut master_fd,
                     &mut slave_fd,
                     std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &size,
+                    std::ptr::null_mut(),
+                    &mut size,
                 )
             },
             0
@@ -196,7 +196,7 @@ fn ctrl_c_clears_multiple_bars_and_preserves_a_clean_shell_prompt() {
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())

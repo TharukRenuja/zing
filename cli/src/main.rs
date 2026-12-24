@@ -913,6 +913,24 @@ async fn run_pipe_mode(mode: &str, url: &str, _args: &Args) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    // Clap's derive-generated parsers need more than Windows' 1 MiB main
+    // thread stack in debug builds.
+    #[cfg(windows)]
+    {
+        let worker = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run_main)
+            .map_err(|e| color_eyre::eyre::eyre!("Cannot start zing: {e}"))?;
+        return match worker.join() {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+    }
+    #[cfg(not(windows))]
+    run_main()
+}
+
+fn run_main() -> Result<()> {
     color_eyre::config::HookBuilder::default()
         .display_env_section(false)
         .install()?;
